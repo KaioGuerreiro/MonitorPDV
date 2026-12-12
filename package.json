@@ -1,0 +1,53 @@
+{
+  "name": "monitor-pdv",
+  "version": "1.0.0",
+  "description": "Monitoramento multi-TV para PDVs (VNC + Câmeras RTSP Hikvision/Intelbras) com rotação automática.",
+  "main": "src/main/main.js",
+  "scripts": {
+    "build:renderer": "esbuild src/renderer/tv.js --bundle --format=esm --target=chrome130 --sourcemap --outfile=dist-renderer/tv.bundle.js && esbuild src/renderer/config.js --bundle --format=esm --target=chrome130 --sourcemap --outfile=dist-renderer/config.bundle.js",
+    "start": "npm run build:renderer && electron .",
+    "test": "node scripts/smoke-test.js",
+    "build:exe": "npm run build:renderer && electron-builder --win dir portable"
+  },
+  "dependencies": {
+    "@novnc/novnc": "^1.7.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0",
+    "esbuild": "^0.25.0"
+  },
+  "build": {
+    "appId": "com.monitorpdv.app",
+    "productName": "MonitorPDV",
+    "files": [
+      "src/main/**/*",
+      "src/preload/**/*",
+      "src/renderer/*.html",
+      "src/renderer/*.css",
+      "dist-renderer/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/bin",
+        "to": "bin",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "MonitorPDV-Portable.exe"
+    },
+    "directories": {
+      "output": "dist"
+    }
+  }
+}

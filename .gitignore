@@ -1,0 +1,24 @@
+# Dependências e builds
+node_modules/
+dist/
+dist-renderer/
+
+# Binários baixados, compilados ou DLLs proprietárias de SDK
+resources/bin/go2rtc.exe
+resources/bin/hikbridge.exe
+resources/bin/hiksdk/
+
+# Notas operacionais locais e arquivos com dados sensíveis / exportações
+CONTEXTO.md
+*.csv
+config.json
+config.backup.json
+.env
+.env.*
+*.log
+
+# Sistema e editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/

@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MonitorPDV — Configurações</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="config-body">
+  <header class="cfg-header">
+    <div class="cfg-brand">
+      <img src="/icon.png" alt="MonitorPDV">
+      <div>
+        <h1>MonitorPDV — Central de Configuração</h1>
+        <p>Gerencie PDVs (VNC + Câmeras RTSP Hikvision/Intelbras), 3 TVs e tempo de alternância</p>
+      </div>
+    </div>
+    <div>
+      <span id="summary-badge" class="tv-meta">0 PDVs • 0 DVRs</span>
+    </div>
+  </header>
+
+  <nav class="cfg-tabs" role="tablist" aria-label="Seções de configuração">
+    <button type="button" class="cfg-tab" role="tab" aria-selected="true" data-tab="pdvs">1. PDVs (<span id="count-pdvs">0</span>)</button>
+    <button type="button" class="cfg-tab" role="tab" aria-selected="false" data-tab="dvrs">2. DVRs / NVRs (<span id="count-dvrs">0</span>)</button>
+    <button type="button" class="cfg-tab" role="tab" aria-selected="false" data-tab="tvs">3. TVs e Rotação</button>
+    <button type="button" class="cfg-tab" role="tab" aria-selected="false" data-tab="backup">4. Importar / Backup</button>
+  </nav>
+
+  <main class="cfg-main">
+    <!-- TAB 1: PDVs -->
+    <section id="panel-pdvs" class="cfg-panel" role="tabpanel">
+      <div class="toolbar">
+        <button id="btn-new-pdv" type="button" class="btn btn-primary">+ Novo PDV</button>
+        <button id="btn-batch-pdv" type="button" class="btn">⚡ Gerar PDVs em Lote</button>
+        <button id="btn-toggle-all-stores" type="button" class="btn" aria-expanded="false">Expandir todas</button>
+        <span class="hint-text">Clique na loja para expandir • Arraste <strong>⋮⋮</strong> para reordenar</span>
+        <div class="toolbar-spacer"></div>
+        <button id="btn-clear-pdvs" type="button" class="btn btn-danger">🗑 Limpar Todos</button>
+      </div>
+      <div id="pdv-reorder-live" class="sr-only" aria-live="polite"></div>
+
+      <div id="pdv-store-groups" class="pdv-accordion" aria-label="PDVs agrupados por loja"></div>
+    </section>
+
+    <!-- TAB 2: DVRs -->
+    <section id="panel-dvrs" class="cfg-panel" role="tabpanel" hidden>
+      <div class="toolbar">
+        <button id="btn-new-dvr" type="button" class="btn btn-primary">+ Novo DVR / NVR</button>
+        <button id="btn-import-ivms" type="button" class="btn">⬆ Importar do iVMS-4200 (.CSV)</button>
+        <p class="hint-text">Cadastre seu DVR/NVR Hikvision ou Intelbras uma vez aqui e apenas selecione o número do canal em cada PDV.</p>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Nome</th>
+              <th>Padrão RTSP</th>
+              <th>IP : Porta</th>
+              <th>Usuário</th>
+              <th>Ações</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-dvrs"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 3: TVs & Rotation -->
+    <section id="panel-tvs" class="cfg-panel" role="tabpanel" hidden>
+      <div class="card-box">
+        <h2>Parâmetros de Grade e Alternância Automática</h2>
+        <div class="form-grid">
+          <div class="field">
+            <label for="cfg-tv-count">Quantidade de TVs</label>
+            <input id="cfg-tv-count" type="number" min="1" max="6" value="3">
+          </div>
+          <div class="field">
+            <label for="cfg-pdvs-per-tv">PDVs por TV (por página)</label>
+            <input id="cfg-pdvs-per-tv" type="number" min="1" max="12" value="6">
+          </div>
+          <div class="field">
+            <label for="cfg-rotation-sec">Tempo para alternar (segundos)</label>
+            <input id="cfg-rotation-sec" type="number" min="5" max="3600" value="30">
+          </div>
+          <div class="field">
+            <label for="cfg-rotation-mode">Modo de rotação</label>
+            <select id="cfg-rotation-mode">
+              <option value="per-tv">Por TV (cada TV alterna os PDVs atribuídos a ela)</option>
+              <option value="global">Pool Global (distribui 18 em 18 nas 3 TVs sem repetir)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-grid-layout">Grade por TV</label>
+            <select id="cfg-grid-layout">
+              <option value="2x3">2×3 (2 colunas × 3 linhas — melhor aproveitamento lado a lado 16:9)</option>
+              <option value="3x2">3×2 (3 colunas × 2 linhas — ideal empilhado)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-card-split">Divisão do card (VNC + Câmera)</label>
+            <select id="cfg-card-split">
+              <option value="horizontal">Lado a lado (VNC à esquerda | Câmera à direita)</option>
+              <option value="vertical">Empilhado (VNC acima / Câmera abaixo)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-vnc-ratio">Proporção da tela VNC (%)</label>
+            <select id="cfg-vnc-ratio">
+              <option value="35">35% VNC / 65% Câmera</option>
+              <option value="50">50% VNC / 50% Câmera (Meio a meio)</option>
+              <option value="65">65% VNC / 35% Câmera</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-cam-fit">Preenchimento da câmera</label>
+            <select id="cfg-cam-fit">
+              <option value="fill">Preencher painel sem bordas (Recomendado)</option>
+              <option value="cover">Recortar para preencher sem distorcer</option>
+              <option value="contain">Manter proporção original (com tarjas)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-hide-cursor">Ocultar mouse na TV após (seg, 0 = nunca)</label>
+            <input id="cfg-hide-cursor" type="number" min="0" max="300" value="5">
+          </div>
+          <div class="field field-full" style="display:flex;flex-wrap:wrap;gap:18px;margin-top:4px;">
+            <label class="field-check"><input id="cfg-keep-streams-alive" type="checkbox"> Manter câmeras e VNC conectados entre trocas de página (troca instantânea)</label>
+            <label class="field-check"><input id="cfg-vnc-fill" type="checkbox"> Esticar tela VNC para preencher 100% do painel</label>
+            <label class="field-check"><input id="cfg-autohide-bar" type="checkbox"> Ocultar barra inferior automaticamente na TV</label>
+            <label class="field-check"><input id="cfg-fullscreen" type="checkbox"> Abrir em Tela Cheia nas TVs</label>
+            <label class="field-check"><input id="cfg-simulate-tvs" type="checkbox"> Simular TVs faltantes em janelas (modo teste)</label>
+            <label class="field-check"><input id="cfg-autostart" type="checkbox"> Iniciar automaticamente com o Windows</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card-box">
+        <div class="toolbar" style="margin-bottom:10px;">
+          <h2 style="margin:0;">Mapeamento de Monitores / TVs Conectados</h2>
+          <div class="toolbar-spacer"></div>
+          <button id="btn-refresh-displays" type="button" class="btn btn-sm">🔄 Atualizar Monitores</button>
+          <button id="btn-identify-displays" type="button" class="btn btn-sm btn-primary">🖥️ Identificar Telas (1, 2, 3)</button>
+        </div>
+        <p id="displays-summary" class="hint-text" style="margin-bottom:12px;"></p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>TV</th>
+                <th>Rótulo</th>
+                <th>Monitor no Windows</th>
+                <th>Tempo próprio (seg, opcional)</th>
+                <th>Grade própria</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-tvs"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Backup / Import -->
+    <section id="panel-backup" class="cfg-panel" role="tabpanel" hidden>
+      <div class="card-box">
+        <h2>Backup Completo da Configuração (.JSON)</h2>
+        <p class="hint-text" style="margin-bottom:12px;">Use para salvar toda a configuração de DVRs, PDVs e TVs e copiar facilmente para o PC das 3 TVs.</p>
+        <div class="toolbar" style="margin-bottom:0;">
+          <button id="btn-export-json" type="button" class="btn btn-primary">⬇ Exportar JSON</button>
+          <button id="btn-import-json" type="button" class="btn">⬆ Importar JSON</button>
+        </div>
+      </div>
+
+      <div class="card-box">
+        <h2>Importar DVRs do iVMS-4200 (.CSV)</h2>
+        <p class="hint-text" style="margin-bottom:12px;">
+          Importa dispositivos do arquivo CSV exportado pelo iVMS-4200 (colunas <code>Name</code>, <code>IP Address</code>, <code>Port No.</code>, <code>Serial No.</code>, <code>User Name</code>, <code>Device Password</code>).
+          Os DVRs entram prontos no modo <strong>Hikvision SDK / iVMS-4200</strong> usando diretamente a porta do iVMS (sem precisar abrir RTSP 554).
+        </p>
+        <div class="toolbar" style="margin-bottom:0;">
+          <button id="btn-import-ivms-backup" type="button" class="btn">⬆ Importar CSV do iVMS-4200</button>
+        </div>
+      </div>
+
+      <div class="card-box">
+        <h2>Planilha de PDVs em Massa (.CSV)</h2>
+        <p class="hint-text" style="margin-bottom:12px;">
+          Formato CSV separado por ponto-e-vírgula (<code>;</code>) com colunas:
+          <code>nome;tv;vnc_host;vnc_port;vnc_password;camera_modo;dvr_nome;canal;rtsp_sub;rtsp_main;ativo</code>
+        </p>
+        <div class="toolbar" style="margin-bottom:0;">
+          <button id="btn-export-csv" type="button" class="btn">⬇ Exportar CSV</button>
+          <button id="btn-import-csv" type="button" class="btn">⬆ Importar CSV (substitui lista atual)</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="cfg-footer">
+    <div id="toast" class="toast-banner" hidden></div>
+    <div class="toolbar-spacer"></div>
+    <button id="btn-relaunch-tvs" type="button" class="btn">📺 Reabrir Telas das TVs</button>
+    <button id="btn-save-apply" type="button" class="btn btn-primary">💾 Salvar e Aplicar nas TVs</button>
+  </footer>
+
+  <!-- MODAL: ADD/EDIT PDV -->
+  <dialog id="dlg-pdv" class="form-dialog" aria-labelledby="dlg-pdv-title">
+    <header class="modal-head">
+      <h1 id="dlg-pdv-title">Novo PDV</h1>
+      <button type="button" class="btn btn-sm" id="btn-pdv-x">✕</button>
+    </header>
+    <div class="modal-body">
+      <div class="form-grid">
+        <div class="field">
+          <label for="pdv-name">Nome do PDV</label>
+          <input id="pdv-name" type="text" placeholder="Ex: PDV 01" required autofocus>
+        </div>
+        <div class="field">
+          <label for="pdv-tv">TV de Exibição</label>
+          <select id="pdv-tv"></select>
+        </div>
+        <div class="field">
+          <label for="pdv-vnc-host">IP / Host do VNC (Caixa)</label>
+          <input id="pdv-vnc-host" type="text" placeholder="192.168.1.101">
+        </div>
+        <div class="field">
+          <label for="pdv-vnc-port">Porta VNC</label>
+          <input id="pdv-vnc-port" type="number" min="1" max="65535" value="5900">
+        </div>
+        <div class="field">
+          <label for="pdv-vnc-pass">Senha VNC (se houver)</label>
+          <input id="pdv-vnc-pass" type="password" placeholder="Opcional">
+        </div>
+        <div class="field" style="align-self:end;">
+          <label class="field-check"><input id="pdv-enabled" type="checkbox" checked> PDV ativo na rotação</label>
+        </div>
+        <div class="field field-full">
+          <label for="pdv-cam-mode">Origem da Câmera</label>
+          <select id="pdv-cam-mode">
+            <option value="dvr">DVR / NVR cadastrado (Hikvision / Intelbras)</option>
+            <option value="url">URL RTSP Direta (Câmera IP ou link manual)</option>
+            <option value="none">Sem câmera (mostrar apenas VNC)</option>
+          </select>
+        </div>
+
+        <div id="pdv-dvr-fields" class="field field-full form-grid" style="gap:12px;">
+          <div class="field">
+            <label for="pdv-dvr-id">DVR / NVR</label>
+            <select id="pdv-dvr-id"></select>
+          </div>
+          <div class="field">
+            <label for="pdv-dvr-channel">Câmera / Canal do DVR</label>
+            <div class="channel-select-row">
+              <select id="pdv-dvr-channel"></select>
+              <button id="btn-refresh-dvr-channels" type="button" class="btn btn-sm" title="Atualizar lista de câmeras do DVR">🔄</button>
+            </div>
+            <small id="pdv-channel-status" class="hint-text"></small>
+          </div>
+        </div>
+
+        <div id="pdv-url-fields" class="field field-full form-grid" style="gap:12px;" hidden>
+          <div class="field field-full">
+            <label for="pdv-rtsp-sub">URL RTSP Sub-stream (Grade — recomendada mais leve)</label>
+            <input id="pdv-rtsp-sub" type="text" placeholder="rtsp://admin:senha@192.168.1.200:554/Streaming/Channels/102">
+          </div>
+          <div class="field field-full">
+            <label for="pdv-rtsp-main">URL RTSP Main-stream (Tela ampliada — opcional)</label>
+            <input id="pdv-rtsp-main" type="text" placeholder="rtsp://admin:senha@192.168.1.200:554/Streaming/Channels/101">
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="btn-modal-test-vnc" type="button" class="btn btn-sm">🔌 Testar Conexão VNC</button>
+        <button id="btn-modal-test-rtsp" type="button" class="btn btn-sm">📹 Testar Câmera RTSP</button>
+      </div>
+      <div id="pdv-test-output" class="test-result" hidden></div>
+    </div>
+    <footer class="modal-foot">
+      <button type="button" class="btn" id="btn-pdv-cancel">Cancelar</button>
+      <button type="button" class="btn btn-primary" id="btn-pdv-save">Salvar PDV</button>
+    </footer>
+  </dialog>
+
+  <!-- MODAL: BATCH PDV GENERATOR -->
+  <dialog id="dlg-batch" class="form-dialog" aria-labelledby="dlg-batch-title">
+    <header class="modal-head">
+      <h1 id="dlg-batch-title">Gerar PDVs em Lote</h1>
+      <button type="button" class="btn btn-sm" id="btn-batch-x">✕</button>
+    </header>
+    <div class="modal-body">
+      <div class="form-grid">
+        <div class="field">
+          <label for="batch-prefix">Prefixo do nome</label>
+          <input id="batch-prefix" type="text" value="PDV" autofocus>
+        </div>
+        <div class="field">
+          <label for="batch-start-num">Número inicial</label>
+          <input id="batch-start-num" type="number" min="1" max="999" value="1">
+        </div>
+        <div class="field">
+          <label for="batch-count">Quantidade de PDVs</label>
+          <input id="batch-count" type="number" min="1" max="100" value="18">
+        </div>
+        <div class="field">
+          <label for="batch-tv-dist">Distribuição nas TVs</label>
+          <select id="batch-tv-dist">
+            <option value="block-6">Sequencial (6 na TV 1, 6 na TV 2, 6 na TV 3...)</option>
+            <option value="round-robin">Alternado (TV 1, TV 2, TV 3...)</option>
+            <option value="auto">Automático (Pool Global / Auto)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="batch-vnc-ip">IP inicial do VNC</label>
+          <input id="batch-vnc-ip" type="text" value="192.168.1.101">
+        </div>
+        <div class="field">
+          <label for="batch-vnc-port">Porta VNC</label>
+          <input id="batch-vnc-port" type="number" min="1" max="65535" value="5900">
+        </div>
+        <div class="field">
+          <label for="batch-vnc-pass">Senha VNC padrão</label>
+          <input id="batch-vnc-pass" type="password" placeholder="Opcional">
+        </div>
+        <div class="field" style="align-self:end;">
+          <label class="field-check"><input id="batch-inc-ip" type="checkbox" checked> Incrementar último octeto do IP (+1 por PDV)</label>
+        </div>
+        <div class="field">
+          <label for="batch-dvr-id">DVR / NVR das Câmeras</label>
+          <select id="batch-dvr-id"></select>
+        </div>
+        <div class="field">
+          <label for="batch-start-ch">Canal inicial do DVR</label>
+          <input id="batch-start-ch" type="number" min="1" max="256" value="1">
+        </div>
+        <div class="field field-full">
+          <label class="field-check"><input id="batch-replace" type="checkbox"> Substituir lista atual de PDVs (desmarcado = adicionar ao final)</label>
+        </div>
+      </div>
+    </div>
+    <footer class="modal-foot">
+      <button type="button" class="btn" id="btn-batch-cancel">Cancelar</button>
+      <button type="button" class="btn btn-primary" id="btn-batch-generate">⚡ Gerar PDVs</button>
+    </footer>
+  </dialog>
+
+  <!-- MODAL: ADD/EDIT DVR -->
+  <dialog id="dlg-dvr" class="form-dialog" aria-labelledby="dlg-dvr-title">
+    <header class="modal-head">
+      <h1 id="dlg-dvr-title">Novo DVR / NVR</h1>
+      <button type="button" class="btn btn-sm" id="btn-dvr-x">✕</button>
+    </header>
+    <div class="modal-body">
+      <div class="form-grid">
+        <div class="field">
+          <label for="dvr-name">Nome do DVR</label>
+          <input id="dvr-name" type="text" placeholder="DVR Frente de Loja" autofocus>
+        </div>
+        <div class="field">
+          <label for="dvr-preset">Padrão / Fabricante</label>
+          <select id="dvr-preset">
+            <option value="hikvision-sdk">Hikvision SDK / iVMS-4200 (Porta 8000 / NAT)</option>
+            <option value="hikvision">Hikvision RTSP (/Streaming/Channels/{ch}02)</option>
+            <option value="intelbras">Intelbras / Dahua (cam/realmonitor)</option>
+            <option value="custom">Personalizado (Template RTSP)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="dvr-ip">IP do DVR / NVR</label>
+          <input id="dvr-ip" type="text" placeholder="192.168.1.200">
+        </div>
+        <div class="field">
+          <label id="dvr-port-label" for="dvr-port">Porta RTSP</label>
+          <input id="dvr-port" type="number" min="1" max="65535" value="554">
+        </div>
+        <div class="field">
+          <label for="dvr-user">Usuário</label>
+          <input id="dvr-user" type="text" value="admin">
+        </div>
+        <div class="field">
+          <label for="dvr-pass">Senha</label>
+          <input id="dvr-pass" type="password">
+        </div>
+        <div id="dvr-custom-fields" class="field field-full form-grid" style="gap:12px;" hidden>
+          <div class="field field-full">
+            <label for="dvr-custom-sub">Template Sub-stream (variáveis: {user}, {pass}, {ip}, {port}, {channel})</label>
+            <input id="dvr-custom-sub" type="text" placeholder="rtsp://{user}:{pass}@{ip}:{port}/Streaming/Channels/{channel}02">
+          </div>
+          <div class="field field-full">
+            <label for="dvr-custom-main">Template Main-stream</label>
+            <input id="dvr-custom-main" type="text" placeholder="rtsp://{user}:{pass}@{ip}:{port}/Streaming/Channels/{channel}01">
+          </div>
+        </div>
+      </div>
+    </div>
+    <footer class="modal-foot">
+      <button type="button" class="btn" id="btn-dvr-cancel">Cancelar</button>
+      <button type="button" class="btn btn-primary" id="btn-dvr-save">Salvar DVR</button>
+    </footer>
+  </dialog>
+
+  <!-- MODAL: CONFIRMATION -->
+  <dialog id="dlg-confirm" class="form-dialog" aria-labelledby="dlg-confirm-title">
+    <header class="modal-head">
+      <h1 id="dlg-confirm-title">Confirmar ação</h1>
+    </header>
+    <div class="modal-body">
+      <p id="dlg-confirm-msg" style="margin:0;"></p>
+    </div>
+    <footer class="modal-foot">
+      <form method="dialog" style="display:flex;gap:8px;margin:0;">
+        <button value="cancel" class="btn" autofocus>Cancelar</button>
+        <button value="confirm" class="btn btn-danger">Confirmar</button>
+      </form>
+    </footer>
+  </dialog>
+
+  <script type="module" src="/config.bundle.js"></script>
+</body>
+</html>

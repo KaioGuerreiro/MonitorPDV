@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MonitorPDV</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="tv-body">
+  <main class="tv-shell">
+    <section id="tv-grid" class="tv-grid" data-layout="2x3" aria-label="Grade de PDVs"></section>
+
+    <footer class="tv-statusbar">
+      <span id="tv-badge" class="tv-badge">TV 1</span>
+      <span id="tv-range" class="tv-meta">0 PDVs</span>
+      <span id="tv-page" class="tv-meta">Página 1 / 1</span>
+
+      <div class="tv-progress-wrap">
+        <div class="tv-progress-track">
+          <div id="tv-progress-fill" class="tv-progress-fill"></div>
+        </div>
+        <span id="tv-countdown" class="tv-countdown">Fixo</span>
+      </div>
+
+      <div class="tv-controls">
+        <button id="btn-prev" type="button" class="tv-btn" title="Página anterior (Seta Esquerda)">◀</button>
+        <button id="btn-pause" type="button" class="tv-btn" title="Pausar/Retomar rotação (Espaço)">⏸</button>
+        <button id="btn-next" type="button" class="tv-btn" title="Próxima página (Seta Direita)">▶</button>
+        <button id="btn-layout" type="button" class="tv-btn" title="Alternar grade 2×3 / 3×2">⊞ 2×3</button>
+        <button id="btn-fullscreen" type="button" class="tv-btn" title="Tela Cheia (F11)">⛶</button>
+        <button id="btn-config" type="button" class="tv-btn" title="Configurações (F2)">⚙ Config (F2)</button>
+      </div>
+
+      <span id="tv-clock" class="tv-clock">--:--:--</span>
+    </footer>
+  </main>
+
+  <dialog id="focus-dialog" class="focus-dialog" aria-labelledby="focus-title">
+    <header class="focus-header">
+      <h1 id="focus-title">PDV em Foco</h1>
+      <span id="focus-status" class="tv-meta"></span>
+      <div class="focus-actions">
+        <button id="btn-focus-control" type="button" class="btn btn-sm">🔒 Somente Visualização</button>
+        <button id="btn-focus-snapshot" type="button" class="btn btn-sm">📷 Capturar Foto</button>
+        <form method="dialog" style="margin:0;">
+          <button id="btn-focus-close" value="close" class="btn btn-sm btn-primary" autofocus>Fechar (Esc)</button>
+        </form>
+      </div>
+    </header>
+    <div id="focus-body" class="focus-body">
+      <div class="pdv-pane">
+        <span class="pdv-pane-label">TELA PDV (VNC)</span>
+        <div id="focus-vnc-mount" class="vnc-mount"></div>
+        <div id="focus-vnc-overlay" class="pane-overlay" hidden></div>
+      </div>
+      <div class="pdv-pane">
+        <span class="pdv-pane-label">CÂMERA ALTA RES.</span>
+        <video id="focus-cam-video" class="cam-video" autoplay muted playsinline></video>
+        <div id="focus-cam-overlay" class="pane-overlay" hidden></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/tv.bundle.js"></script>
+</body>
+</html>
