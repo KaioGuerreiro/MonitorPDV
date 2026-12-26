@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,6 +33,22 @@ use crate::theme::{apply_monitor_theme, ACCENT, BG_CANVAS, TEXT_PRIMARY, TEXT_SE
 use crate::ui::config_view::{render_config_screen, ConfigAction, ConfigUiState};
 use crate::ui::focus_view::{render_focus_modal, FocusAction};
 use crate::ui::tv_view::{render_tv_screen, PaneRenderData, TvAction, TvCardRenderData};
+use crate::ui::update_view::{
+    render_update_banner, render_update_modal, UpdateAction, UpdateUiState,
+};
+use crate::updater::{
+    self, DownloadProgress, ReleaseInfo,
+};
+
+const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(5);
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateModalTarget {
+    None,
+    Tv(WindowId),
+    Config,
+}
 
 enum AsyncEvent {
     Toast { msg: String, is_error: bool },
@@ -42,6 +59,12 @@ enum AsyncEvent {
         message: String,
         cache: bool,
     },
+    UpdateCheckResult(Result<Option<ReleaseInfo>, String>),
+    UpdateDownloadReady {
+        work_dir: PathBuf,
+        extract_dir: PathBuf,
+    },
+    UpdateInstallFailed(String),
 }
 
 struct GpuWindowState {
@@ -74,8 +97,12 @@ impl GpuWindowState {
         } else {
             caps.formats[0]
         };
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::AutoVsync) {
-            wgpu::PresentMode::AutoVsync
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else if caps.present_modes.contains(&wgpu::PresentMode::AutoNoVsync) {
+            wgpu::PresentMode::AutoNoVsync
         } else {
             wgpu::PresentMode::Fifo
         };
@@ -242,6 +269,7 @@ struct TrayBundle {
     id_relaunch: tray_icon::menu::MenuId,
     id_identify: tray_icon::menu::MenuId,
     id_pause: tray_icon::menu::MenuId,
+    id_check_update: tray_icon::menu::MenuId,
     id_quit: tray_icon::menu::MenuId,
 }
 
@@ -276,10 +304,17 @@ pub struct MonitorPdvApp {
     async_tx: mpsc::Sender<AsyncEvent>,
     async_rx: mpsc::Receiver<AsyncEvent>,
     last_tick: Instant,
+    last_render_tick: Instant,
     startup_done: bool,
     pending_relaunch_tvs: bool,
     pending_open_config: bool,
     pending_identify: bool,
+    update_state: UpdateUiState,
+    update_banner_dismissed: bool,
+    update_modal_target: UpdateModalTarget,
+    update_check_manual: bool,
+    next_update_check: Option<Instant>,
+    pending_update_exit: bool,
     exit_code: i32,
 }
 
@@ -337,10 +372,21 @@ impl MonitorPdvApp {
             async_tx,
             async_rx,
             last_tick: Instant::now(),
+            last_render_tick: Instant::now(),
             startup_done: false,
             pending_relaunch_tvs: false,
             pending_open_config: false,
             pending_identify: false,
+            update_state: UpdateUiState::Idle,
+            update_banner_dismissed: false,
+            update_modal_target: UpdateModalTarget::None,
+            update_check_manual: false,
+            next_update_check: if test_startup {
+                None
+            } else {
+                Some(Instant::now() + UPDATE_INITIAL_DELAY)
+            },
+            pending_update_exit: false,
             exit_code: 0,
         })
     }
@@ -405,11 +451,13 @@ impl MonitorPdvApp {
         let i_rel = MenuItem::new("Reabrir Telas das TVs", true, None);
         let i_id = MenuItem::new("Identificar Monitores", true, None);
         let i_pause = MenuItem::new("Pausar / Retomar Rotação", true, None);
+        let i_update = MenuItem::new("Verificar Atualizações", true, None);
         let i_quit = MenuItem::new("Sair", true, None);
         let _ = menu.append(&i_cfg);
         let _ = menu.append(&i_rel);
         let _ = menu.append(&i_id);
         let _ = menu.append(&i_pause);
+        let _ = menu.append(&i_update);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&i_quit);
 
@@ -428,6 +476,7 @@ impl MonitorPdvApp {
                     id_relaunch: i_rel.id().clone(),
                     id_identify: i_id.id().clone(),
                     id_pause: i_pause.id().clone(),
+                    id_check_update: i_update.id().clone(),
                     id_quit: i_quit.id().clone(),
                 });
             }
@@ -456,6 +505,7 @@ impl MonitorPdvApp {
         let device = self.gpu_device.as_ref().unwrap();
         let registry = self.shared_registry.as_ref().unwrap().clone();
         let icon = Self::make_window_icon();
+        let winit_monitors: Vec<_> = event_loop.available_monitors().collect();
 
         for (tv_index, assign_opt) in assignments.into_iter().enumerate() {
             let Some(assign) = assign_opt else {
@@ -510,7 +560,14 @@ impl MonitorPdvApp {
                 attrs = attrs.with_window_icon(Some(ic));
             }
             if should_fs {
-                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+                let target_mon = winit_monitors
+                    .iter()
+                    .find(|m| {
+                        let p = m.position();
+                        p.x == disp.x && p.y == disp.y
+                    })
+                    .cloned();
+                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(target_mon)));
             }
 
             let Ok(win) = event_loop.create_window(attrs) else {
@@ -540,7 +597,7 @@ impl MonitorPdvApp {
                     focus: None,
                 },
             );
-            if self.test_startup {
+            if self.test_startup && self.tv_windows.len() >= 2 {
                 break;
             }
         }
@@ -763,6 +820,11 @@ impl MonitorPdvApp {
     }
 
     fn save_and_apply_config(&mut self, next: AppConfig) -> Result<(), String> {
+        let layout_changed = next.general.tv_count != self.config.general.tv_count
+            || next.general.fullscreen != self.config.general.fullscreen
+            || next.general.simulate_missing_tvs != self.config.general.simulate_missing_tvs
+            || next.tvs.iter().map(|t| t.display_id).collect::<Vec<_>>()
+                != self.config.tvs.iter().map(|t| t.display_id).collect::<Vec<_>>();
         let saved = self
             .config_store
             .save(next)
@@ -771,6 +833,9 @@ impl MonitorPdvApp {
         apply_autostart(self.config.general.auto_start_windows);
         let updates = self.rotation.configure(&self.config);
         self.apply_rotation_updates(updates);
+        if layout_changed {
+            self.pending_relaunch_tvs = true;
+        }
         if let Some(ui) = &mut self.config_ui {
             ui.draft = saved;
             ui.set_toast("Configurações salvas e aplicadas nas TVs!", false);
@@ -968,6 +1033,13 @@ impl MonitorPdvApp {
                         }
                     }
                 }
+                ConfigAction::CheckUpdates => {
+                    self.update_modal_target = UpdateModalTarget::Config;
+                    self.start_update_check(true);
+                }
+                ConfigAction::OpenUpdateModal => {
+                    self.update_modal_target = UpdateModalTarget::Config;
+                }
                 ConfigAction::TestPdv { pdv } => {
                     let dvrs = self
                         .config_ui
@@ -1099,6 +1171,169 @@ impl MonitorPdvApp {
                         }
                     }
                 }
+                AsyncEvent::UpdateCheckResult(res) => {
+                    let manual = self.update_check_manual;
+                    self.update_check_manual = false;
+                    match res {
+                        Ok(Some(info)) => {
+                            let new_tag = info.tag_name.clone();
+                            let prev_tag = match &self.update_state {
+                                UpdateUiState::Available(old) => Some(old.tag_name.clone()),
+                                _ => None,
+                            };
+                            if prev_tag.as_deref() != Some(new_tag.as_str()) || manual {
+                                self.update_banner_dismissed = false;
+                            }
+                            log::info!("Atualização disponível: {new_tag}");
+                            self.update_state = UpdateUiState::Available(info);
+                        }
+                        Ok(None) => {
+                            if manual {
+                                self.update_state = UpdateUiState::UpToDate;
+                                if let Some(ui) = &mut self.config_ui {
+                                    ui.set_toast(
+                                        format!(
+                                            "Você já está na versão mais recente (v{}).",
+                                            updater::CURRENT_VERSION
+                                        ),
+                                        false,
+                                    );
+                                }
+                            } else {
+                                self.update_state = UpdateUiState::Idle;
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_state = UpdateUiState::Error(err.clone());
+                                if let Some(ui) = &mut self.config_ui {
+                                    ui.set_toast(format!("Erro ao verificar atualização: {err}"), true);
+                                }
+                            } else {
+                                log::warn!("Falha ao verificar atualizações no GitHub: {err}");
+                                self.update_state = UpdateUiState::Idle;
+                            }
+                        }
+                    }
+                }
+                AsyncEvent::UpdateDownloadReady {
+                    work_dir,
+                    extract_dir,
+                } => {
+                    self.update_state = UpdateUiState::Applying;
+                    let install_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                    let Some(install_dir) = install_dir else {
+                        self.update_state = UpdateUiState::Error(
+                            "Não foi possível determinar a pasta de instalação.".to_string(),
+                        );
+                        continue;
+                    };
+                    let current_pid = std::process::id();
+                    let hik_pid = self.stream_pool.hik.child_pid();
+                    match updater::prepare_and_launch_self_update(
+                        &work_dir,
+                        &extract_dir,
+                        &install_dir,
+                        current_pid,
+                        hik_pid,
+                    ) {
+                        Ok(()) => {
+                            log::info!("Script de atualização iniciado. Encerrando para aplicar...");
+                            self.pending_update_exit = true;
+                        }
+                        Err(err) => {
+                            log::error!("Falha iniciando auto-atualização: {err}");
+                            self.update_state = UpdateUiState::Error(err);
+                        }
+                    }
+                }
+                AsyncEvent::UpdateInstallFailed(err) => {
+                    log::error!("Falha baixando/verificando atualização: {err}");
+                    self.update_state = UpdateUiState::Error(err);
+                }
+            }
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. } | UpdateUiState::Applying
+        ) {
+            return;
+        }
+        self.update_check_manual = manual;
+        self.update_state = UpdateUiState::Checking;
+        self.next_update_check = Some(Instant::now() + UPDATE_CHECK_INTERVAL);
+        let tx = self.async_tx.clone();
+        std::thread::Builder::new()
+            .name("monitorpdv-update-check".to_string())
+            .spawn(move || {
+                let res = updater::check_for_updates();
+                let _ = tx.send(AsyncEvent::UpdateCheckResult(res));
+            })
+            .ok();
+    }
+
+    fn start_update_download(&mut self, info: ReleaseInfo) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. } | UpdateUiState::Applying
+        ) {
+            return;
+        }
+        let progress = Arc::new(DownloadProgress::new(info.asset_size));
+        self.update_state = UpdateUiState::Downloading {
+            info: info.clone(),
+            progress: progress.clone(),
+        };
+        let tx = self.async_tx.clone();
+        std::thread::Builder::new()
+            .name("monitorpdv-update-dl".to_string())
+            .spawn(move || match updater::download_verify_and_extract(&info, &progress) {
+                Ok((work_dir, extract_dir)) => {
+                    let _ = tx.send(AsyncEvent::UpdateDownloadReady {
+                        work_dir,
+                        extract_dir,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AsyncEvent::UpdateInstallFailed(err));
+                }
+            })
+            .ok();
+    }
+
+    fn handle_update_actions(&mut self, source: UpdateModalTarget, actions: Vec<UpdateAction>) {
+        for action in actions {
+            match action {
+                UpdateAction::OpenModal => {
+                    self.update_modal_target = source;
+                }
+                UpdateAction::DismissBanner => {
+                    self.update_banner_dismissed = true;
+                }
+                UpdateAction::CloseModal => {
+                    if !matches!(
+                        self.update_state,
+                        UpdateUiState::Downloading { .. } | UpdateUiState::Applying
+                    ) {
+                        self.update_modal_target = UpdateModalTarget::None;
+                    }
+                }
+                UpdateAction::StartDownload(info) => {
+                    self.update_modal_target = source;
+                    self.start_update_download(info);
+                }
+                UpdateAction::OpenReleasePage(url) => {
+                    updater::open_url_in_browser(&url);
+                }
+                UpdateAction::CheckNow => {
+                    self.update_modal_target = source;
+                    self.start_update_check(true);
+                }
             }
         }
     }
@@ -1213,291 +1448,219 @@ fn default_channels(count: u32) -> Vec<HikChannelInfo> {
         .collect()
 }
 
-impl ApplicationHandler for MonitorPdvApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.startup_done {
+impl MonitorPdvApp {
+    fn render_identify_window(&mut self, window_id: WindowId) {
+        let Some(id_entry) = self.identify_windows.get_mut(&window_id) else {
             return;
-        }
-        self.startup_done = true;
+        };
+        let device = self.gpu_device.as_ref().unwrap();
+        let queue = self.gpu_queue.as_ref().unwrap();
+        let idx = id_entry.monitor_idx;
+        let res = id_entry.resolution.clone();
+        id_entry.gpu.render(device, queue, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(BG_CANVAS))
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(36.0);
+                        ui.label(
+                            egui::RichText::new(idx.to_string())
+                                .size(84.0)
+                                .strong()
+                                .color(ACCENT),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("Monitor {idx} • {res}"))
+                                .size(16.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                });
+        });
+    }
 
-        if let Err(err) = self.ensure_gpu() {
-            log::error!("Erro inicializando GPU: {err}");
-            self.exit_code = 1;
-            event_loop.exit();
-            return;
+    fn render_config_window(&mut self) {
+        let mut actions = Vec::new();
+        let mut update_actions = Vec::new();
+        let show_modal = self.update_modal_target == UpdateModalTarget::Config;
+        let update_state_ref = &self.update_state;
+        if let Some((_, ref mut cfg_gpu)) = self.config_window {
+            let device = self.gpu_device.as_ref().unwrap();
+            let queue = self.gpu_queue.as_ref().unwrap();
+            if let Some(ui_state) = self.config_ui.as_mut() {
+                cfg_gpu.render(device, queue, |ctx| {
+                    actions = render_config_screen(ctx, ui_state, update_state_ref);
+                    if show_modal {
+                        update_actions = render_update_modal(ctx, update_state_ref);
+                    }
+                });
+            }
         }
-
-        if !self.test_startup {
-            prevent_display_sleep(true);
-            apply_autostart(self.config.general.auto_start_windows);
-            self.init_tray_and_hotkey();
+        if !actions.is_empty() {
+            self.handle_config_actions(actions);
         }
-
-        self.open_tv_windows(event_loop);
-        if self.test_startup || self.config.pdvs.is_empty() {
-            self.open_config_window(event_loop);
+        if !update_actions.is_empty() {
+            self.handle_update_actions(UpdateModalTarget::Config, update_actions);
         }
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        // Identify overlay windows
-        if let Some(id_entry) = self.identify_windows.get_mut(&window_id) {
-            if matches!(event, WindowEvent::CloseRequested) {
-                self.identify_windows.remove(&window_id);
-                return;
-            }
-            if matches!(event, WindowEvent::RedrawRequested) {
-                let device = self.gpu_device.as_ref().unwrap();
-                let queue = self.gpu_queue.as_ref().unwrap();
-                let idx = id_entry.monitor_idx;
-                let res = id_entry.resolution.clone();
-                id_entry.gpu.render(device, queue, |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::none().fill(BG_CANVAS))
-                        .show(ctx, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(36.0);
-                                ui.label(
-                                    egui::RichText::new(idx.to_string())
-                                        .size(84.0)
-                                        .strong()
-                                        .color(ACCENT),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("Monitor {idx} • {res}"))
-                                        .size(16.0)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            });
-                        });
-                });
-            }
-            return;
-        }
-
-        // Config window
-        if let Some((cfg_wid, ref mut cfg_gpu)) = self.config_window {
-            if window_id == cfg_wid {
-                let _ = cfg_gpu.egui_winit.on_window_event(&cfg_gpu.window, &event);
-                match event {
-                    WindowEvent::CloseRequested => {
-                        self.config_window = None;
-                        self.config_ui = None;
-                        if self.tv_windows.is_empty() {
-                            event_loop.exit();
-                        }
-                        return;
-                    }
-                    WindowEvent::Resized(new_size) => {
-                        let device = self.gpu_device.as_ref().unwrap();
-                        cfg_gpu.resize(device, new_size);
-                    }
-                    WindowEvent::RedrawRequested => {
-                        let mut actions = Vec::new();
-                        let device = self.gpu_device.as_ref().unwrap();
-                        let queue = self.gpu_queue.as_ref().unwrap();
-                        if let Some(ui_state) = self.config_ui.as_mut() {
-                            cfg_gpu.render(device, queue, |ctx| {
-                                actions = render_config_screen(ctx, ui_state);
-                            });
-                        }
-                        if !actions.is_empty() {
-                            self.handle_config_actions(actions);
-                        }
-                    }
-                    _ => {}
-                }
-                return;
-            }
-        }
-
-        // TV windows
+    fn render_tv_window(&mut self, window_id: WindowId) {
         let mut tv_actions = Vec::new();
         let mut focus_actions = Vec::new();
-        let mut close_tv = false;
-        let mut close_focus = false;
+        let mut update_actions = Vec::new();
+        let banner_info = if !self.update_banner_dismissed {
+            match &self.update_state {
+                UpdateUiState::Available(info) => Some(info),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let show_modal = self.update_modal_target == UpdateModalTarget::Tv(window_id);
+        let update_state_ref = &self.update_state;
 
         if let Some(entry) = self.tv_windows.get_mut(&window_id) {
-            let _ = entry
-                .gpu
-                .egui_winit
-                .on_window_event(&entry.gpu.window, &event);
+            let device = self.gpu_device.as_ref().unwrap();
+            let queue = self.gpu_queue.as_ref().unwrap();
+            let clock_text = chrono::Local::now().format("%H:%M:%S").to_string();
 
-            match &event {
-                WindowEvent::CloseRequested => {
-                    close_tv = true;
-                }
-                WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } => {
-                    entry.gpu.last_pointer_move = Instant::now();
-                    if entry.gpu.cursor_hidden {
-                        entry.gpu.window.set_cursor_visible(true);
-                        entry.gpu.cursor_hidden = false;
+            if let Some(focus) = &mut entry.focus {
+                let vnc_frame = if let Some(vnc) = &focus.vnc {
+                    let f = vnc.fb.snapshot_if_newer(focus.vnc_last_gen);
+                    if let Some(ref nf) = f {
+                        focus.vnc_last_gen = nf.seq;
                     }
-                }
-                WindowEvent::Resized(new_size) => {
-                    let device = self.gpu_device.as_ref().unwrap();
-                    entry.gpu.resize(device, *new_size);
-                }
-                WindowEvent::KeyboardInput { event: key_ev, .. } => {
-                    if key_ev.state == ElementState::Pressed {
-                        match key_ev.logical_key {
-                            Key::Named(NamedKey::F2) => {
-                                tv_actions.push(TvAction::OpenConfig);
-                            }
-                            Key::Named(NamedKey::F11) => {
-                                tv_actions.push(TvAction::ToggleFullscreen(entry.tv_index));
-                            }
-                            Key::Named(NamedKey::Escape) if entry.focus.is_some() => {
-                                close_focus = true;
-                            }
-                            Key::Named(NamedKey::Space) if entry.focus.is_none() => {
-                                tv_actions.push(TvAction::TogglePause(entry.tv_index));
-                            }
-                            Key::Named(NamedKey::ArrowRight) if entry.focus.is_none() => {
-                                tv_actions.push(TvAction::NextPage(entry.tv_index));
-                            }
-                            Key::Named(NamedKey::ArrowLeft) if entry.focus.is_none() => {
-                                tv_actions.push(TvAction::PrevPage(entry.tv_index));
-                            }
-                            _ => {}
+                    f
+                } else {
+                    None
+                };
+                let vnc_has_content = focus.vnc_last_gen > 0 || vnc_frame.is_some();
+                let vnc_size = focus.vnc.as_ref().map(|v| v.fb.size());
+                let vnc_status = focus
+                    .vnc
+                    .as_ref()
+                    .map(|v| v.status())
+                    .unwrap_or_else(|| StreamStatus::Offline("VNC não configurado".to_string()));
+                let cam_slot = self.stream_pool.get(&focus.cam_key);
+                let cam_frame = cam_slot.and_then(|s| s.latest_frame());
+                let cam_has_content = cam_frame.is_some();
+                let cam_status = cam_slot
+                    .map(|s| s.status())
+                    .unwrap_or_else(|| StreamStatus::Offline("Câmera não configurada".to_string()));
+
+                let vnc_data = PaneRenderData {
+                    slot_id: format!("focus:vnc:{}", focus.pdv.id),
+                    frame: vnc_frame,
+                    has_content: vnc_has_content,
+                    status: vnc_status,
+                };
+                let cam_data = PaneRenderData {
+                    slot_id: focus.cam_key.clone(),
+                    frame: cam_frame,
+                    has_content: cam_has_content,
+                    status: cam_status,
+                };
+                let cam_fit = entry.state.camera_fit;
+                let vnc_fill = entry.state.vnc_fill;
+
+                entry.gpu.render(device, queue, |ctx| {
+                    if let Some(info) = banner_info {
+                        if let Some(ua) = render_update_banner(ctx, info) {
+                            update_actions.push(ua);
                         }
                     }
-                    // Forward keyboard to VNC when Focus control is unlocked
-                    if let Some(focus) = &entry.focus {
-                        if !focus.view_only {
-                            if let Some(vnc) = &focus.vnc {
-                                if let Some(ks) = keysym_from_winit(&key_ev.logical_key) {
-                                    vnc.send_key(key_ev.state == ElementState::Pressed, ks);
-                                }
-                            }
-                        }
+                    focus_actions = render_focus_modal(
+                        ctx,
+                        &focus.pdv,
+                        &focus.status_text,
+                        focus.view_only,
+                        &vnc_data,
+                        &cam_data,
+                        vnc_size,
+                        cam_fit,
+                        vnc_fill,
+                    );
+                    if show_modal {
+                        update_actions.extend(render_update_modal(ctx, update_state_ref));
                     }
-                }
-                WindowEvent::RedrawRequested => {
-                    let device = self.gpu_device.as_ref().unwrap();
-                    let queue = self.gpu_queue.as_ref().unwrap();
-                    let clock_text = chrono::Local::now().format("%H:%M:%S").to_string();
-
-                    if let Some(focus) = &mut entry.focus {
-                        let vnc_frame = if let Some(vnc) = &focus.vnc {
-                            let f = vnc.fb.snapshot_if_newer(focus.vnc_last_gen);
+                });
+            } else {
+                let mut cards = Vec::with_capacity(entry.state.pdvs.len());
+                for pdv in &entry.state.pdvs {
+                    let (vnc_frame, vnc_has_content, vnc_status) =
+                        if let Some((_, sess)) = self.vnc_pool.get(&pdv.id) {
+                            let last_g = self.vnc_last_gen.get(&pdv.id).copied().unwrap_or(0);
+                            let f = sess.fb.snapshot_if_newer(last_g);
                             if let Some(ref nf) = f {
-                                focus.vnc_last_gen = nf.seq;
+                                self.vnc_last_gen.insert(pdv.id.clone(), nf.seq);
                             }
-                            f
+                            (f, sess.fb.generation() > 0, sess.status())
                         } else {
-                            None
+                            (
+                                None,
+                                false,
+                                StreamStatus::Offline("VNC não configurado".to_string()),
+                            )
                         };
-                        let vnc_has_content = focus.vnc_last_gen > 0 || vnc_frame.is_some();
-                        let vnc_size = focus.vnc.as_ref().map(|v| v.fb.size());
-                        let vnc_status = focus
-                            .vnc
-                            .as_ref()
-                            .map(|v| v.status())
-                            .unwrap_or_else(|| StreamStatus::Offline("VNC não configurado".to_string()));
-                        let cam_slot = self.stream_pool.get(&focus.cam_key);
-                        let cam_frame = cam_slot.and_then(|s| s.latest_frame());
-                        let cam_has_content = cam_frame.is_some();
-                        let cam_status = cam_slot
-                            .map(|s| s.status())
-                            .unwrap_or_else(|| StreamStatus::Offline("Câmera não configurada".to_string()));
 
-                        let vnc_data = PaneRenderData {
-                            slot_id: format!("focus:vnc:{}", focus.pdv.id),
+                    let cam_key = format!("cam:{}:sub", pdv.id);
+                    let (cam_frame, cam_has_content, cam_status) =
+                        if let Some(slot) = self.stream_pool.get(&cam_key) {
+                            let f = slot.latest_frame();
+                            let has = f.is_some();
+                            (f, has, slot.status())
+                        } else {
+                            (
+                                None,
+                                false,
+                                StreamStatus::Offline("Câmera não configurada".to_string()),
+                            )
+                        };
+
+                    cards.push(TvCardRenderData {
+                        pdv,
+                        vnc: PaneRenderData {
+                            slot_id: format!("vnc:{}", pdv.id),
                             frame: vnc_frame,
                             has_content: vnc_has_content,
                             status: vnc_status,
-                        };
-                        let cam_data = PaneRenderData {
-                            slot_id: focus.cam_key.clone(),
+                        },
+                        cam: PaneRenderData {
+                            slot_id: cam_key,
                             frame: cam_frame,
                             has_content: cam_has_content,
                             status: cam_status,
-                        };
-                        let cam_fit = entry.state.camera_fit;
-                        let vnc_fill = entry.state.vnc_fill;
-
-                        entry.gpu.render(device, queue, |ctx| {
-                            focus_actions = render_focus_modal(
-                                ctx,
-                                &focus.pdv,
-                                &focus.status_text,
-                                focus.view_only,
-                                &vnc_data,
-                                &cam_data,
-                                vnc_size,
-                                cam_fit,
-                                vnc_fill,
-                            );
-                        });
-                    } else {
-                        let mut cards = Vec::with_capacity(entry.state.pdvs.len());
-                        for pdv in &entry.state.pdvs {
-                            let (vnc_frame, vnc_has_content, vnc_status) = if let Some((_, sess)) = self.vnc_pool.get(&pdv.id) {
-                                let last_g = self.vnc_last_gen.get(&pdv.id).copied().unwrap_or(0);
-                                let f = sess.fb.snapshot_if_newer(last_g);
-                                if let Some(ref nf) = f {
-                                    self.vnc_last_gen.insert(pdv.id.clone(), nf.seq);
-                                }
-                                (f, sess.fb.generation() > 0, sess.status())
-                            } else {
-                                (
-                                    None,
-                                    false,
-                                    StreamStatus::Offline("VNC não configurado".to_string()),
-                                )
-                            };
-
-                            let cam_key = format!("cam:{}:sub", pdv.id);
-                            let (cam_frame, cam_has_content, cam_status) = if let Some(slot) = self.stream_pool.get(&cam_key) {
-                                let f = slot.latest_frame();
-                                let has = f.is_some();
-                                (f, has, slot.status())
-                            } else {
-                                (
-                                    None,
-                                    false,
-                                    StreamStatus::Offline("Câmera não configurada".to_string()),
-                                )
-                            };
-
-                            cards.push(TvCardRenderData {
-                                pdv,
-                                vnc: PaneRenderData {
-                                    slot_id: format!("vnc:{}", pdv.id),
-                                    frame: vnc_frame,
-                                    has_content: vnc_has_content,
-                                    status: vnc_status,
-                                },
-                                cam: PaneRenderData {
-                                    slot_id: cam_key,
-                                    frame: cam_frame,
-                                    has_content: cam_has_content,
-                                    status: cam_status,
-                                },
-                            });
-                        }
-                        let state_ref = &entry.state;
-                        let last_move = entry.gpu.last_pointer_move;
-                        entry.gpu.render(device, queue, |ctx| {
-                            tv_actions =
-                                render_tv_screen(ctx, state_ref, &cards, last_move, &clock_text);
-                        });
-                    }
+                        },
+                    });
                 }
-                _ => {}
+                let state_ref = &entry.state;
+                let last_move = entry.gpu.last_pointer_move;
+                entry.gpu.render(device, queue, |ctx| {
+                    if let Some(info) = banner_info {
+                        if let Some(ua) = render_update_banner(ctx, info) {
+                            update_actions.push(ua);
+                        }
+                    }
+                    tv_actions = render_tv_screen(ctx, state_ref, &cards, last_move, &clock_text);
+                    if show_modal {
+                        update_actions.extend(render_update_modal(ctx, update_state_ref));
+                    }
+                });
             }
         }
 
-        if close_focus {
-            self.close_focus_on_tv(window_id);
+        self.process_tv_actions(window_id, focus_actions, tv_actions);
+        if !update_actions.is_empty() {
+            self.handle_update_actions(UpdateModalTarget::Tv(window_id), update_actions);
         }
+    }
 
+    fn process_tv_actions(
+        &mut self,
+        window_id: WindowId,
+        focus_actions: Vec<FocusAction>,
+        tv_actions: Vec<TvAction>,
+    ) {
         for fa in focus_actions {
             match fa {
                 FocusAction::Close => self.close_focus_on_tv(window_id),
@@ -1594,8 +1757,165 @@ impl ApplicationHandler for MonitorPdvApp {
                 TvAction::OpenFocus(pdv) => self.open_focus_on_tv(window_id, pdv),
             }
         }
+    }
+}
+
+impl ApplicationHandler for MonitorPdvApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.startup_done {
+            return;
+        }
+        self.startup_done = true;
+
+        if let Err(err) = self.ensure_gpu() {
+            log::error!("Erro inicializando GPU: {err}");
+            self.exit_code = 1;
+            event_loop.exit();
+            return;
+        }
+
+        if !self.test_startup {
+            prevent_display_sleep(true);
+            apply_autostart(self.config.general.auto_start_windows);
+            self.init_tray_and_hotkey();
+        }
+
+        self.open_tv_windows(event_loop);
+        if self.test_startup || self.config.pdvs.is_empty() {
+            self.open_config_window(event_loop);
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        // Identify overlay windows
+        if self.identify_windows.contains_key(&window_id) {
+            if matches!(event, WindowEvent::CloseRequested) {
+                self.identify_windows.remove(&window_id);
+                return;
+            }
+            if matches!(event, WindowEvent::RedrawRequested) {
+                self.render_identify_window(window_id);
+            }
+            return;
+        }
+
+        // Config window
+        if let Some((cfg_wid, ref mut cfg_gpu)) = self.config_window {
+            if window_id == cfg_wid {
+                let _ = cfg_gpu.egui_winit.on_window_event(&cfg_gpu.window, &event);
+                match event {
+                    WindowEvent::CloseRequested => {
+                        self.config_window = None;
+                        self.config_ui = None;
+                        if self.update_modal_target == UpdateModalTarget::Config {
+                            self.update_modal_target = UpdateModalTarget::None;
+                        }
+                        if self.tv_windows.is_empty() {
+                            event_loop.exit();
+                        }
+                        return;
+                    }
+                    WindowEvent::Resized(new_size) => {
+                        let device = self.gpu_device.as_ref().unwrap();
+                        cfg_gpu.resize(device, new_size);
+                    }
+                    WindowEvent::RedrawRequested => {
+                        self.render_config_window();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
+
+        // TV windows
+        let mut tv_actions = Vec::new();
+        let mut close_tv = false;
+        let mut close_focus = false;
+        let mut do_redraw = false;
+
+        if let Some(entry) = self.tv_windows.get_mut(&window_id) {
+            let _ = entry
+                .gpu
+                .egui_winit
+                .on_window_event(&entry.gpu.window, &event);
+
+            match &event {
+                WindowEvent::CloseRequested => {
+                    close_tv = true;
+                }
+                WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } => {
+                    entry.gpu.last_pointer_move = Instant::now();
+                    if entry.gpu.cursor_hidden {
+                        entry.gpu.window.set_cursor_visible(true);
+                        entry.gpu.cursor_hidden = false;
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    let device = self.gpu_device.as_ref().unwrap();
+                    entry.gpu.resize(device, *new_size);
+                }
+                WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                    if key_ev.state == ElementState::Pressed {
+                        match key_ev.logical_key {
+                            Key::Named(NamedKey::F2) => {
+                                tv_actions.push(TvAction::OpenConfig);
+                            }
+                            Key::Named(NamedKey::F11) => {
+                                tv_actions.push(TvAction::ToggleFullscreen(entry.tv_index));
+                            }
+                            Key::Named(NamedKey::Escape) if entry.focus.is_some() => {
+                                close_focus = true;
+                            }
+                            Key::Named(NamedKey::Space) if entry.focus.is_none() => {
+                                tv_actions.push(TvAction::TogglePause(entry.tv_index));
+                            }
+                            Key::Named(NamedKey::ArrowRight) if entry.focus.is_none() => {
+                                tv_actions.push(TvAction::NextPage(entry.tv_index));
+                            }
+                            Key::Named(NamedKey::ArrowLeft) if entry.focus.is_none() => {
+                                tv_actions.push(TvAction::PrevPage(entry.tv_index));
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Forward keyboard to VNC when Focus control is unlocked
+                    if let Some(focus) = &entry.focus {
+                        if !focus.view_only {
+                            if let Some(vnc) = &focus.vnc {
+                                if let Some(ks) = keysym_from_winit(&key_ev.logical_key) {
+                                    vnc.send_key(key_ev.state == ElementState::Pressed, ks);
+                                }
+                            }
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    do_redraw = true;
+                }
+                _ => {}
+            }
+        }
+
+        if close_focus {
+            self.close_focus_on_tv(window_id);
+        }
+        if !tv_actions.is_empty() {
+            self.process_tv_actions(window_id, Vec::new(), tv_actions);
+        }
+        if do_redraw {
+            self.render_tv_window(window_id);
+        }
 
         if close_tv {
+            if self.update_modal_target == UpdateModalTarget::Tv(window_id) {
+                self.update_modal_target = UpdateModalTarget::None;
+            }
             self.tv_windows.remove(&window_id);
             if self.tv_windows.is_empty() && self.config_window.is_none() {
                 event_loop.exit();
@@ -1605,6 +1925,19 @@ impl ApplicationHandler for MonitorPdvApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.drain_async_events();
+
+        if self.pending_update_exit {
+            event_loop.exit();
+            return;
+        }
+
+        if !self.test_startup {
+            if let Some(next_check) = self.next_update_check {
+                if Instant::now() >= next_check {
+                    self.start_update_check(false);
+                }
+            }
+        }
 
         // Tray menu events
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
@@ -1618,6 +1951,13 @@ impl ApplicationHandler for MonitorPdvApp {
                 } else if ev.id == tray.id_pause {
                     let (_, updates) = self.rotation.toggle_global_pause();
                     self.apply_rotation_updates(updates);
+                } else if ev.id == tray.id_check_update {
+                    if self.config_window.is_some() {
+                        self.update_modal_target = UpdateModalTarget::Config;
+                    } else if let Some(&wid) = self.tv_windows.keys().next() {
+                        self.update_modal_target = UpdateModalTarget::Tv(wid);
+                    }
+                    self.start_update_check(true);
                 } else if ev.id == tray.id_quit {
                     event_loop.exit();
                     return;
@@ -1670,53 +2010,64 @@ impl ApplicationHandler for MonitorPdvApp {
             }
         }
 
-        // Request redraws (~30fps for live video panes)
-        for entry in self.tv_windows.values() {
-            entry.gpu.window.request_redraw();
-        }
-        if let Some((_, ref cfg_gpu)) = self.config_window {
-            cfg_gpu.window.request_redraw();
-        }
-        for id_entry in self.identify_windows.values() {
-            id_entry.gpu.window.request_redraw();
-        }
+        // Render ALL open windows fairly on a 33ms tick (~30fps) instead of calling
+        // request_redraw() in a tight loop (which causes Win32 WM_PAINT starvation on
+        // unfocused TV windows because WM_PAINT prioritizes the focused window).
+        let frame_interval = Duration::from_millis(33);
+        if now.duration_since(self.last_render_tick) >= frame_interval {
+            self.last_render_tick = now;
 
-        if self.test_startup {
-            if self.test_frames_left == 0 {
-                let hik_ok = self
-                    .rt
-                    .block_on(self.stream_pool.hik.wait_ready(Duration::from_secs(8)));
-                if !hik_ok {
-                    log::error!("monitor-pdv-hik.exe daemon não conectou no modo --test-startup");
-                    self.exit_code = 1;
-                } else {
-                    log::info!("Daemon monitor-pdv-hik.exe conectado (PID={})", self.stream_pool.hik.child_pid());
-                }
-
-                // Verify snapshot PNG generation into a temp directory and clean it up immediately
-                match save_snapshot_png_to_dir(
-                    &std::env::temp_dir(),
-                    "monitorpdv-smoke-test",
-                    None,
-                    None,
-                ) {
-                    Ok(tmp_png) => {
-                        let _ = std::fs::remove_file(tmp_png);
-                    }
-                    Err(e) => {
-                        log::error!("Snapshot test failed: {e}");
-                        self.exit_code = 1;
-                    }
-                }
-                event_loop.exit();
-                return;
+            let tv_ids: Vec<WindowId> = self.tv_windows.keys().copied().collect();
+            for wid in tv_ids {
+                self.render_tv_window(wid);
             }
-            self.test_frames_left -= 1;
+            if self.config_window.is_some() {
+                self.render_config_window();
+            }
+            let id_wids: Vec<WindowId> = self.identify_windows.keys().copied().collect();
+            for wid in id_wids {
+                self.render_identify_window(wid);
+            }
+
+            if self.test_startup {
+                if self.test_frames_left == 0 {
+                    let hik_ok = self
+                        .rt
+                        .block_on(self.stream_pool.hik.wait_ready(Duration::from_secs(8)));
+                    if !hik_ok {
+                        log::error!("monitor-pdv-hik.exe daemon não conectou no modo --test-startup");
+                        self.exit_code = 1;
+                    } else {
+                        log::info!(
+                            "Daemon monitor-pdv-hik.exe conectado (PID={})",
+                            self.stream_pool.hik.child_pid()
+                        );
+                    }
+
+                    match save_snapshot_png_to_dir(
+                        &std::env::temp_dir(),
+                        "monitorpdv-smoke-test",
+                        None,
+                        None,
+                    ) {
+                        Ok(tmp_png) => {
+                            let _ = std::fs::remove_file(tmp_png);
+                        }
+                        Err(e) => {
+                            log::error!("Snapshot test failed: {e}");
+                            self.exit_code = 1;
+                        }
+                    }
+                    event_loop.exit();
+                    return;
+                }
+                self.test_frames_left -= 1;
+            }
         }
 
         let _ = TEXT_PRIMARY;
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(33),
+            self.last_render_tick + frame_interval,
         ));
     }
 

@@ -32,14 +32,20 @@ tokio.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
 bytes.workspace = true
+hex.workspace = true
+sha2 = "0.10"
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_System_Power",
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_System_Registry",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

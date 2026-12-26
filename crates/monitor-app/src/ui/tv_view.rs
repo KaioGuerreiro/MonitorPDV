@@ -171,7 +171,7 @@ pub fn render_tv_screen(
                             actions.push(TvAction::ToggleLayout(state.tv_index));
                         }
                         if small_bar_btn(ui, ">")
-                            .on_hover_text("Próxima página (→)")
+                            .on_hover_text("Próxima página (Seta Dir)")
                             .clicked()
                         {
                             actions.push(TvAction::NextPage(state.tv_index));
@@ -184,7 +184,7 @@ pub fn render_tv_screen(
                             actions.push(TvAction::TogglePause(state.tv_index));
                         }
                         if small_bar_btn(ui, "<")
-                            .on_hover_text("Página anterior (←)")
+                            .on_hover_text("Página anterior (Seta Esq)")
                             .clicked()
                         {
                             actions.push(TvAction::PrevPage(state.tv_index));

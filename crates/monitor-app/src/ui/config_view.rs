@@ -10,8 +10,10 @@ use monitor_core::{
 use crate::platform::MonitorInfo;
 use crate::theme::{
     ACCENT, ACCENT_STRONG, BG_CANVAS, BG_ELEVATED, BG_SURFACE, BORDER_SUBTLE,
-    STATUS_OFFLINE, STATUS_ONLINE, TEXT_PRIMARY, TEXT_SECONDARY,
+    STATUS_CONNECTING, STATUS_OFFLINE, STATUS_ONLINE, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::ui::update_view::UpdateUiState;
+use crate::updater::CURRENT_VERSION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigTab {
@@ -32,6 +34,8 @@ pub enum ConfigAction {
     ExportCsv,
     ImportCsv,
     ImportIvmsCsv,
+    CheckUpdates,
+    OpenUpdateModal,
     TestPdv { pdv: PdvConfig },
     TestPdvModalVnc { host: String, port: u16 },
     TestPdvModalCam { pdv: PdvConfig },
@@ -144,7 +148,11 @@ impl ConfigUiState {
     }
 }
 
-pub fn render_config_screen(ctx: &egui::Context, ui_state: &mut ConfigUiState) -> Vec<ConfigAction> {
+pub fn render_config_screen(
+    ctx: &egui::Context,
+    ui_state: &mut ConfigUiState,
+    update_state: &UpdateUiState,
+) -> Vec<ConfigAction> {
     let mut actions = Vec::new();
 
     // Header
@@ -293,7 +301,7 @@ pub fn render_config_screen(ctx: &egui::Context, ui_state: &mut ConfigUiState) -
                 ConfigTab::Pdvs => render_pdvs_tab(ui, ui_state, &mut actions),
                 ConfigTab::Dvrs => render_dvrs_tab(ui, ui_state, &mut actions),
                 ConfigTab::Tvs => render_tvs_tab(ui, ui_state, &mut actions),
-                ConfigTab::Backup => render_backup_tab(ui, &mut actions),
+                ConfigTab::Backup => render_backup_tab(ui, update_state, &mut actions),
             });
         });
 
@@ -427,7 +435,7 @@ fn render_pdvs_tab(
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let arrow = if is_open { "▼" } else { "▶" };
+                    let arrow = if is_open { "v" } else { ">" };
                     if ui
                         .button(
                             RichText::new(format!("{arrow}  {}", group.label))
@@ -455,13 +463,15 @@ fn render_pdvs_tab(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if ui
-                            .add_enabled(g_idx + 1 < group_count, egui::Button::new("↓"))
+                            .add_enabled(g_idx + 1 < group_count, egui::Button::new("v"))
+                            .on_hover_text("Mover loja para baixo")
                             .clicked()
                         {
                             move_store = Some((g_idx, 1));
                         }
                         if ui
-                            .add_enabled(g_idx > 0, egui::Button::new("↑"))
+                            .add_enabled(g_idx > 0, egui::Button::new("^"))
+                            .on_hover_text("Mover loja para cima")
                             .clicked()
                         {
                             move_store = Some((g_idx, -1));
@@ -496,11 +506,16 @@ fn render_pdvs_tab(
 
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if ui.add_enabled(pos > 0, egui::Button::new("↑")).clicked() {
+                            if ui
+                                .add_enabled(pos > 0, egui::Button::new("^"))
+                                .on_hover_text("Mover PDV para cima")
+                                .clicked()
+                            {
                                 swap_pdvs = Some((pdv_idx, group.pdv_indices[pos - 1]));
                             }
                             if ui
-                                .add_enabled(pos + 1 < g_len, egui::Button::new("↓"))
+                                .add_enabled(pos + 1 < g_len, egui::Button::new("v"))
+                                .on_hover_text("Mover PDV para baixo")
                                 .clicked()
                             {
                                 swap_pdvs = Some((pdv_idx, group.pdv_indices[pos + 1]));
@@ -616,7 +631,7 @@ fn render_dvrs_tab(
                 },
             });
         }
-        if ui.button("⬆ Importar do iVMS-4200 (.CSV)").clicked() {
+        if ui.button("Importar do iVMS-4200 (.CSV)").clicked() {
             actions.push(ConfigAction::ImportIvmsCsv);
         }
     });
@@ -869,12 +884,12 @@ fn render_tvs_tab(
                         .display_id
                         .and_then(|id| displays.iter().find(|d| d.id == id))
                         .map(|d| d.summary.as_str())
-                        .unwrap_or("Automático (esq → dir)");
+                        .unwrap_or("Automático (esq -> dir)");
                     egui::ComboBox::from_id_salt(("tv_disp", tv.tv_index))
                         .selected_text(current_disp_lbl)
                         .width(240.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut tv.display_id, None, "Automático (esq → dir)");
+                            ui.selectable_value(&mut tv.display_id, None, "Automático (esq -> dir)");
                             for d in &displays {
                                 ui.selectable_value(&mut tv.display_id, Some(d.id), &d.summary);
                             }
@@ -908,7 +923,95 @@ fn render_tvs_tab(
         });
 }
 
-fn render_backup_tab(ui: &mut egui::Ui, actions: &mut Vec<ConfigAction>) {
+fn render_backup_tab(
+    ui: &mut egui::Ui,
+    update_state: &UpdateUiState,
+    actions: &mut Vec<ConfigAction>,
+) {
+    egui::Frame::none()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(egui::Margin::same(14.0))
+        .show(ui, |ui| {
+            ui.heading(RichText::new("Atualizações (GitHub Releases)").size(15.0));
+            ui.label(
+                RichText::new(format!("Versão instalada: v{CURRENT_VERSION}"))
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add_space(4.0);
+            let (status_msg, status_col, busy) = match update_state {
+                UpdateUiState::Idle => (
+                    "Verificação automática ativa (a cada 6 horas).".to_string(),
+                    TEXT_SECONDARY,
+                    false,
+                ),
+                UpdateUiState::Checking => (
+                    "Verificando novas versões no GitHub...".to_string(),
+                    ACCENT,
+                    true,
+                ),
+                UpdateUiState::UpToDate => (
+                    "[OK] Você já está na versão mais recente.".to_string(),
+                    STATUS_ONLINE,
+                    false,
+                ),
+                UpdateUiState::Available(info) => (
+                    format!("[!] Nova versão disponível: {}", info.tag_name),
+                    ACCENT,
+                    false,
+                ),
+                UpdateUiState::Downloading { info, progress } => {
+                    let pct = (progress.fraction() * 100.0).round();
+                    (
+                        format!("Baixando {} ({pct:.0}%)...", info.tag_name),
+                        STATUS_CONNECTING,
+                        true,
+                    )
+                }
+                UpdateUiState::Applying => (
+                    "Aplicando atualização e reiniciando...".to_string(),
+                    STATUS_CONNECTING,
+                    true,
+                ),
+                UpdateUiState::Error(err) => (
+                    format!("Erro ao verificar: {err}"),
+                    STATUS_OFFLINE,
+                    false,
+                ),
+            };
+            ui.label(RichText::new(status_msg).size(12.0).color(status_col));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Verificar Atualizações").fill(BG_ELEVATED),
+                    )
+                    .clicked()
+                {
+                    actions.push(ConfigAction::CheckUpdates);
+                }
+                if let UpdateUiState::Available(info) = update_state {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("Baixar e Instalar ({})", info.tag_name))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_STRONG),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ConfigAction::OpenUpdateModal);
+                    }
+                }
+            });
+        });
+
+    ui.add_space(10.0);
     egui::Frame::none()
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -925,12 +1028,12 @@ fn render_backup_tab(ui: &mut egui::Ui, actions: &mut Vec<ConfigAction>) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add(egui::Button::new("⬇ Exportar JSON").fill(ACCENT_STRONG))
+                    .add(egui::Button::new("Exportar JSON").fill(ACCENT_STRONG))
                     .clicked()
                 {
                     actions.push(ConfigAction::ExportJson);
                 }
-                if ui.button("⬆ Importar JSON").clicked() {
+                if ui.button("Importar JSON").clicked() {
                     actions.push(ConfigAction::ImportJson);
                 }
             });
@@ -951,7 +1054,7 @@ fn render_backup_tab(ui: &mut egui::Ui, actions: &mut Vec<ConfigAction>) {
                 .color(TEXT_SECONDARY),
             );
             ui.add_space(8.0);
-            if ui.button("⬆ Importar CSV do iVMS-4200").clicked() {
+            if ui.button("Importar CSV do iVMS-4200").clicked() {
                 actions.push(ConfigAction::ImportIvmsCsv);
             }
         });
@@ -972,10 +1075,10 @@ fn render_backup_tab(ui: &mut egui::Ui, actions: &mut Vec<ConfigAction>) {
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("⬇ Exportar CSV").clicked() {
+                if ui.button("Exportar CSV").clicked() {
                     actions.push(ConfigAction::ExportCsv);
                 }
-                if ui.button("⬆ Importar CSV (substitui lista)").clicked() {
+                if ui.button("Importar CSV (substitui lista)").clicked() {
                     actions.push(ConfigAction::ImportCsv);
                 }
             });

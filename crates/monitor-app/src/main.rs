@@ -4,6 +4,7 @@ mod app;
 mod platform;
 mod theme;
 mod ui;
+mod updater;
 
 use winit::event_loop::EventLoop;
 
