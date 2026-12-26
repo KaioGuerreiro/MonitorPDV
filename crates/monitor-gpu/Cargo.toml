@@ -1,0 +1,17 @@
+[package]
+name = "monitor-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+monitor-core = { path = "../monitor-core" }
+bytemuck.workspace = true
+parking_lot.workspace = true
+wgpu = "23"
+egui-wgpu = "0.30"
+egui = "0.30"
+
+[dev-dependencies]
+bytes.workspace = true
+pollster.workspace = true

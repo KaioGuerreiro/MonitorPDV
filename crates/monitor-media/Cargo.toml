@@ -1,0 +1,27 @@
+[package]
+name = "monitor-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+monitor-core = { path = "../monitor-core" }
+tokio.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+log.workspace = true
+rand.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+zune-jpeg.workspace = true
+retina = "0.4"
+futures = "0.3"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }

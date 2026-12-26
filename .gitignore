@@ -2,6 +2,8 @@
 node_modules/
 dist/
 dist-renderer/
+dist-rust/
+target/
 
 # Binários baixados, compilados ou DLLs proprietárias de SDK
 resources/bin/go2rtc.exe

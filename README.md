@@ -1,64 +1,69 @@
-# MonitorPDV
+# MonitorPDV v2.0.0 (100% Nativo em Rust)
 
-Aplicação desktop Windows (Electron) para monitoramento simultâneo de PDVs (Tela **VNC** + **Câmera** via RTSP ou Hikvision SDK) em múltiplas TVs com rotação automática de páginas.
+Aplicação desktop Windows para monitoramento simultâneo de PDVs (Tela **VNC** + **Câmera** via RTSP ou Hikvision SDK) em múltiplas TVs com rotação automática de páginas.
+
+A partir da **v2.0.0**, o MonitorPDV conta com uma reescrita **100% nativa em Rust** (GPU direta via Vulkan/DX12 + WGSL, cliente VNC RFB 3.8 próprio, daemon único 32-bit para Hikvision SDK e decodificação de vídeo via Windows Media Foundation), mantendo total compatibilidade com o arquivo de configuração `%APPDATA%\monitor-pdv\config.json` da versão Electron anterior.
+
+## Comparativo v2.0 (Rust) vs v1.0 (Electron)
+
+| Recurso | v1.0 (Electron) | v2.0 (100% Rust) |
+| :--- | :---: | :---: |
+| Tamanho do app (sem `hiksdk/`) | `264,97 MB` | **`17,43 MB`** (**15,2× menor**) |
+| Binários principais | Electron + Node + `go2rtc.exe` + N× `hikbridge.exe` (.NET) | `MonitorPDV.exe` (`14,96 MB`) + `monitor-pdv-hik.exe` (`2,47 MB`) |
+| Pipeline Hikvision H.265 | YV12 → loop RGB C# → GDI+ JPEG → `go2rtc` → WS → Chromium | **Daemon único** → **YV12 cru** → **shader WGSL na GPU** |
+| Cliente VNC | `@novnc/novnc` + proxy WebSocket em Node.js | **RFB 3.3/3.7/3.8 nativo em Rust** (sem WebSocket/JS) |
+| Dependências externas de runtime | Chromium / .NET Framework | **100% DLLs nativas do Windows + UCRT** |
+
+## Arquitetura do Workspace Rust
+
+- **`crates/monitor-core`**: configuração (`config.json` compatível, backup atômico, CSV/iVMS-4200), `RotationEngine` (`per-tv` e `global`) e protocolo binário IPC `YV12`.
+- **`crates/monitor-hik`** (`monitor-pdv-hik.exe`, 32-bit): daemon residente único que carrega `HCNetSDK.dll`/`PlayCtrl.dll`, compartilha login por DVR, consulta canais/EZVIZ via ISAPI e entrega frames `YV12` crus com pausa automática para cards ocultos.
+- **`crates/monitor-vnc`**: cliente RFB 3.3/3.7/3.8 nativo (`None` e `VNC DES`, encodings `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `ZRLE`, `Tight Fill/Basic/JPEG`, `DesktopSize`, watchdog e input completo).
+- **`crates/monitor-media`**: supervisor do daemon Hikvision, cliente RTSP nativo (`retina` TCP), decoder **Windows Media Foundation** (H.264/HEVC → `NV12`), decoder MJPEG e pool de concorrência.
+- **`crates/monitor-gpu`**: renderizador `wgpu` com shaders WGSL nativos para `YV12`, `NV12` e `RGBA` (`fill`, `cover`, `contain`) sem re-upload em frames estáticos.
+- **`crates/monitor-app`** (`MonitorPDV.exe`, 64-bit): app multi-TV `winit` + `wgpu` + `egui`, Visão Ampliada com controle VNC e captura PNG, Central de Configuração em 4 abas, bandeja do sistema, atalho global `Ctrl+Shift+F2`, single-instance e autostart no Windows.
 
 ## Principais Recursos
 
-- **Monitoramento Multi-TV (até 3 TVs):** distribuição configurável por TV (`per-tv`) ou em lote sincronizado (`global`), com até 6 PDVs por tela (`2×3` ou `3×2`) e suporte a tela cheia por monitor.
-- **Tela VNC + Câmera no mesmo card:** cliente `@novnc/novnc` integrado com ponte WebSocket autenticada em loopback (`127.0.0.1`) e streaming via `go2rtc` (`WebRTC → MSE → MJPEG`).
-- **Suporte nativo a DVRs Hikvision (`hikbridge.exe`):** ponte C# 32-bit utilizando o `HCNetSDK` e `PlayCtrl` (inclui listagem automática de canais analógicos/IP via ISAPI, descriptografia EZVIZ quando habilitada e fallback automático H.265/HEVC → MJPEG em escala reduzida para grade).
-- **Warm Card Pool:** pré-carregamento da próxima página e preservação das conexões ativas entre trocas de tela para alternância instantânea, pausando a decodificação visual enquanto os cards ficam fora da tela.
-- **Watchdogs anti-congelamento:** reconexão automática para VNC (sonda RFB periódica + ping WebSocket + `keepalive` TCP) e câmeras (detecção de ausência de novos quadros em WebRTC/MSE/MJPEG).
-- **Tela de Configuração (`F2`):** PDVs agrupados em submenus expansíveis por loja, reordenação por arrastar e soltar, seleção dinâmica de canais do DVR, gerador em lote, importação de DVRs do iVMS-4200 (`.csv`) e backup/restauração em JSON/CSV.
+- **Monitoramento Multi-TV (até 6 TVs):** distribuição `per-tv` ou em lote sincronizado (`global`), grades `2×3`, `3×2` ou dinâmica, divisão horizontal/vertical, proporção VNC/Câmera ajustável e tela cheia por monitor.
+- **Warm Card Pool:** pré-carregamento da próxima página e preservação das conexões entre trocas de tela, pausando cópia/renderização de cards ocultos.
+- **Watchdogs anti-congelamento:** reconexão automática para VNC (sonda RFB 1×1) e câmeras (detecção de ausência de frames).
+- **Central de Configuração (`F2` ou `Ctrl+Shift+F2`):** PDVs agrupados por loja, reordenação, carregamento dinâmico de canais do DVR, gerador em lote, importação de DVRs do iVMS-4200 (`.csv`), mapeamento/identificação de monitores e backup JSON/CSV.
+- **Visão Ampliada (duplo clique ou `+`):** VNC em alta resolução + câmera em `main-stream`, alternância entre Somente Visualização / Controle Ativo e captura PNG (`1280×520`) em `Imagens\MonitorPDV`.
 
-## Pré-requisitos (Ambiente de Desenvolvimento)
+## Como Usar o Pacote do Release (Windows x64)
 
-- **Windows 10/11 (x64)**
-- **Node.js 18+** (`npm`)
-- **.NET Framework 4.x** (`C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe`) para compilar `tools/hikbridge/Program.cs`
-- **iVMS-4200** instalado localmente (usado pelo script de build para copiar as DLLs nativas do `HCNetSDK` / `PlayCtrl` para `resources/bin/hiksdk/`)
+1. Baixe `MonitorPDV-v2.0.0-win64-rust.zip` na aba **Releases** e extraia em uma pasta (ex.: `C:\MonitorPDV`).
+2. Para DVRs no modo **Hikvision SDK / iVMS-4200**:
+   - Se o **iVMS-4200** já estiver instalado no mesmo PC, o `monitor-pdv-hik.exe` localiza as DLLs automaticamente.
+   - Para tornar a pasta portátil (sem depender do iVMS-4200 em outra máquina), execute `copy-hiksdk.ps1` no PowerShell para copiar as DLLs proprietárias do SDK para `hiksdk\` ao lado do executável:
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\copy-hiksdk.ps1
+     ```
+3. Execute **`MonitorPDV.exe`**.
 
-## Como Instalar e Executar
+> As DLLs proprietárias do `HCNetSDK`/`PlayCtrl` não são redistribuídas no repositório nem no `.zip` do release.
 
-> No PowerShell com política restrita para scripts `.ps1`, utilize `npm.cmd` e `npx.cmd`.
+## Como Compilar do Código-Fonte (Rust)
 
-1. Instalar dependências Node.js:
-   ```powershell
-   npm.cmd install
-   ```
+Pré-requisitos no Windows 10/11 x64:
+- **Rust** (`stable-x86_64-pc-windows-gnullvm` + target `i686-pc-windows-gnullvm`)
+- **llvm-mingw** (UCRT) em `%LOCALAPPDATA%\MonitorPDV-tools\llvm-mingw\bin` (ou no `PATH`)
+- **iVMS-4200** instalado (ou DLLs do SDK em `resources/bin/hiksdk/`)
 
-2. Baixar o binário `go2rtc.exe` para `resources/bin/`:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts/download-go2rtc.ps1
-   ```
-
-3. Compilar o `hikbridge.exe` e copiar as DLLs do SDK a partir do iVMS-4200 local:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts/build-hikbridge.ps1
-   ```
-
-4. Gerar o bundle do renderer e rodar os testes automatizados:
-   ```powershell
-   npm.cmd run build:renderer
-   npm.cmd test
-   ```
-
-5. Iniciar a aplicação em modo desenvolvimento:
-   ```powershell
-   npm.cmd start
-   ```
-
-## Como Gerar o Executável (.exe)
+Executar testes e compilar release:
 
 ```powershell
-npm.cmd run build:exe
+cargo test --target x86_64-pc-windows-gnullvm --workspace
+cargo test --target i686-pc-windows-gnullvm -p monitor-hik
+powershell -ExecutionPolicy Bypass -File scripts/build-rust.ps1
 ```
 
-Os artefatos serão gerados em `dist/` (`dist\win-unpacked\MonitorPDV.exe` e `dist\MonitorPDV-Portable.exe`), ignorados pelo Git.
+Os executáveis e recursos serão montados em `dist-rust/MonitorPDV/`.
 
 ## Persistência de Configurações
 
-As configurações reais de lojas, PDVs, DVRs, endereços IP e senhas são salvas fora do repositório, em:
+As configurações reais de lojas, PDVs, DVRs, endereços IP e senhas são salvas fora do repositório em:
 
 ```text
 %APPDATA%\monitor-pdv\config.json
@@ -70,4 +75,16 @@ As configurações reais de lojas, PDVs, DVRs, endereços IP e senhas são salva
 - `F11`: alterna tela cheia na TV focada
 - `Espaço`: pausa ou retoma a rotação
 - `←` / `→`: volta ou avança a página manualmente
-- **Duplo clique** em qualquer card: abre a **Visão Ampliada** (com opção de controle VNC, câmera em resolução principal e captura PNG para `Imagens\MonitorPDV`)
+- **Duplo clique** em qualquer card (ou botão `+`): abre a **Visão Ampliada**
+- `Esc`: fecha a Visão Ampliada
+
+## Versão Legada (Electron v1.0)
+
+Os arquivos originais em Electron permanecem preservados no repositório (`src/`, `tools/`, `package.json`, `scripts/smoke-test.js`). Para executá-los:
+
+```powershell
+npm.cmd install
+powershell -ExecutionPolicy Bypass -File scripts/download-go2rtc.ps1
+powershell -ExecutionPolicy Bypass -File scripts/build-hikbridge.ps1
+npm.cmd start
+```
