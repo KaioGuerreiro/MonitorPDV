@@ -200,6 +200,109 @@ fn default_admin_user() -> String {
     "admin".to_string()
 }
 
+fn default_stream_fps() -> u32 {
+    10
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraResolution {
+    #[default]
+    SubStream,
+    Sd480p,
+    Hd720p,
+    FullHd,
+}
+
+impl CameraResolution {
+    pub fn uses_main_stream(self) -> bool {
+        matches!(self, CameraResolution::Hd720p | CameraResolution::FullHd)
+    }
+
+    pub fn max_width(self) -> u32 {
+        match self {
+            CameraResolution::SubStream | CameraResolution::FullHd => 0,
+            CameraResolution::Sd480p => 854,
+            CameraResolution::Hd720p => 1280,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            CameraResolution::SubStream => "sub",
+            CameraResolution::Sd480p => "480p",
+            CameraResolution::Hd720p => "720p",
+            CameraResolution::FullHd => "fullhd",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CameraResolution::SubStream => "Sub-stream (Padrão / Leve)",
+            CameraResolution::Sd480p => "480p (máx. 854×480)",
+            CameraResolution::Hd720p => "HD 720p (Main-stream)",
+            CameraResolution::FullHd => "Full HD / Original (Main-stream)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VncResolution {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Native,
+}
+
+impl VncResolution {
+    pub fn max_width(self) -> u32 {
+        match self {
+            VncResolution::Low => 640,
+            VncResolution::Medium => 1024,
+            VncResolution::High => 1280,
+            VncResolution::Native => 0,
+        }
+    }
+
+    pub fn jpeg_quality(self) -> u8 {
+        match self {
+            VncResolution::Low => 2,
+            VncResolution::Medium => 5,
+            VncResolution::High => 7,
+            VncResolution::Native => 9,
+        }
+    }
+
+    pub fn compression_level(self) -> u8 {
+        match self {
+            VncResolution::Low => 8,
+            VncResolution::Medium => 6,
+            VncResolution::High => 4,
+            VncResolution::Native => 2,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            VncResolution::Low => "low",
+            VncResolution::Medium => "medium",
+            VncResolution::High => "high",
+            VncResolution::Native => "native",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VncResolution::Low => "Baixa (640px • Econômica)",
+            VncResolution::Medium => "Média (1024px • Equilibrada)",
+            VncResolution::High => "Alta (1280px • Nítida)",
+            VncResolution::Native => "Original / Nativa (Máxima)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeneralConfig {
@@ -235,6 +338,14 @@ pub struct GeneralConfig {
     pub auto_hide_bar: bool,
     #[serde(default = "default_true")]
     pub keep_streams_alive: bool,
+    #[serde(default)]
+    pub camera_resolution: CameraResolution,
+    #[serde(default = "default_stream_fps")]
+    pub camera_fps: u32,
+    #[serde(default)]
+    pub vnc_resolution: VncResolution,
+    #[serde(default = "default_stream_fps")]
+    pub vnc_fps: u32,
 }
 
 impl Default for GeneralConfig {
@@ -256,6 +367,10 @@ impl Default for GeneralConfig {
             vnc_fill: false,
             auto_hide_bar: false,
             keep_streams_alive: true,
+            camera_resolution: CameraResolution::SubStream,
+            camera_fps: 10,
+            vnc_resolution: VncResolution::Medium,
+            vnc_fps: 10,
         }
     }
 }
@@ -332,11 +447,24 @@ impl Default for DvrConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub default_dvr_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdvConfig {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub store: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -367,6 +495,7 @@ impl Default for PdvConfig {
     fn default() -> Self {
         Self {
             id: make_id("pdv"),
+            store: String::new(),
             name: "PDV 01".to_string(),
             tv_index: TvAssignment::Index(0),
             order: 0,
@@ -393,6 +522,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub tvs: Vec<TvConfig>,
     #[serde(default)]
+    pub stores: Vec<StoreConfig>,
+    #[serde(default)]
     pub dvrs: Vec<DvrConfig>,
     #[serde(default)]
     pub pdvs: Vec<PdvConfig>,
@@ -408,6 +539,7 @@ impl Default for AppConfig {
                 TvConfig::new_default(1),
                 TvConfig::new_default(2),
             ],
+            stores: Vec::new(),
             dvrs: Vec::new(),
             pdvs: Vec::new(),
         }
@@ -511,12 +643,31 @@ pub fn normalize_dvr(mut dvr: DvrConfig, index: usize) -> DvrConfig {
     dvr
 }
 
+pub fn normalize_store(mut store: StoreConfig, index: usize) -> StoreConfig {
+    store.id = if store.id.trim().is_empty() {
+        make_id("store")
+    } else {
+        store.id.trim().to_string()
+    };
+    store.name = {
+        let trimmed = store.name.trim();
+        if trimmed.is_empty() {
+            format!("LOJA {}", index + 1)
+        } else {
+            trimmed.to_string()
+        }
+    };
+    store.default_dvr_id = store.default_dvr_id.trim().to_string();
+    store
+}
+
 pub fn normalize_pdv(mut pdv: PdvConfig, index: usize) -> PdvConfig {
     pdv.id = if pdv.id.trim().is_empty() {
         make_id("pdv")
     } else {
         pdv.id
     };
+    pdv.store = pdv.store.trim().to_string();
     pdv.name = {
         let trimmed = pdv.name.trim();
         if trimmed.is_empty() {
@@ -540,6 +691,8 @@ pub fn normalize_config(mut cfg: AppConfig) -> AppConfig {
     cfg.general.rotation_seconds = cfg.general.rotation_seconds.clamp(5, 3600);
     cfg.general.vnc_ratio = cfg.general.vnc_ratio.clamp(20, 80);
     cfg.general.hide_cursor_seconds = cfg.general.hide_cursor_seconds.clamp(0, 300);
+    cfg.general.camera_fps = cfg.general.camera_fps.clamp(1, 30);
+    cfg.general.vnc_fps = cfg.general.vnc_fps.clamp(1, 30);
 
     let tv_count = cfg.general.tv_count;
     let raw_tvs = std::mem::take(&mut cfg.tvs);
@@ -571,6 +724,17 @@ pub fn normalize_config(mut cfg: AppConfig) -> AppConfig {
         .enumerate()
         .map(|(idx, d)| normalize_dvr(d, idx))
         .collect();
+
+    let mut seen_stores = std::collections::HashSet::new();
+    let mut normalized_stores = Vec::new();
+    for (idx, s) in cfg.stores.into_iter().enumerate() {
+        let ns = normalize_store(s, idx);
+        let key = ns.name.trim().to_uppercase();
+        if seen_stores.insert(key) {
+            normalized_stores.push(ns);
+        }
+    }
+    cfg.stores = normalized_stores;
 
     cfg.pdvs = cfg
         .pdvs
@@ -877,6 +1041,7 @@ pub fn import_pdvs_from_csv(csv_text: &str, dvrs: &[DvrConfig]) -> Vec<PdvConfig
         imported.push(normalize_pdv(
             PdvConfig {
                 id: make_id("pdv"),
+                store: String::new(),
                 name: name.to_string(),
                 tv_index,
                 order: idx as i64,
@@ -1179,10 +1344,23 @@ impl ConfigStore {
 }
 
 /// Groups a PDV into a store key/label matching config.js `getPdvStoreInfo`.
+pub fn store_group_key(name: &str) -> String {
+    format!("store:{}", name.trim().to_uppercase())
+}
+
 pub fn get_pdv_store_info(pdv: &PdvConfig, dvrs: &[DvrConfig]) -> (String, String, String) {
+    if !pdv.store.trim().is_empty() {
+        let label = pdv.store.trim().to_string();
+        let dvr_id = if pdv.camera_mode == CameraMode::Dvr {
+            pdv.dvr_id.clone()
+        } else {
+            String::new()
+        };
+        return (store_group_key(&label), label, dvr_id);
+    }
     if pdv.camera_mode == CameraMode::Dvr && !pdv.dvr_id.is_empty() {
         if let Some(dvr) = dvrs.iter().find(|d| d.id == pdv.dvr_id) {
-            return (format!("dvr:{}", dvr.id), dvr.name.clone(), dvr.id.clone());
+            return (store_group_key(&dvr.name), dvr.name.clone(), dvr.id.clone());
         }
     }
     let upper = pdv.name.to_uppercase();
@@ -1190,7 +1368,7 @@ pub fn get_pdv_store_info(pdv: &PdvConfig, dvrs: &[DvrConfig]) -> (String, Strin
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             let label = format!("LOJA {digits}");
-            return (format!("name:{label}"), label, String::new());
+            return (store_group_key(&label), label, String::new());
         }
     }
     (

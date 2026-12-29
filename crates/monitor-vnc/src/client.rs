@@ -1,6 +1,21 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VncQuality {
+    pub jpeg_quality: u8,
+    pub compression: u8,
+}
+
+impl Default for VncQuality {
+    fn default() -> Self {
+        Self {
+            jpeg_quality: 5,
+            compression: 6,
+        }
+    }
+}
 
 use monitor_core::StreamStatus;
 use parking_lot::RwLock;
@@ -97,6 +112,7 @@ pub struct VncSession {
     status: Arc<RwLock<StreamStatus>>,
     hidden: Arc<AtomicBool>,
     view_only: Arc<AtomicBool>,
+    max_fps: Arc<AtomicU32>,
     stopped: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<VncCommand>,
     task: Option<JoinHandle<()>>,
@@ -110,12 +126,33 @@ impl VncSession {
         view_only: bool,
         hidden: bool,
     ) -> Self {
+        Self::spawn_with_options(
+            host,
+            port,
+            password,
+            view_only,
+            hidden,
+            VncQuality::default(),
+            10,
+        )
+    }
+
+    pub fn spawn_with_options(
+        host: String,
+        port: u16,
+        password: String,
+        view_only: bool,
+        hidden: bool,
+        quality: VncQuality,
+        max_fps: u32,
+    ) -> Self {
         let fb = Arc::new(Framebuffer::new(0, 0));
         let status = Arc::new(RwLock::new(StreamStatus::Connecting(
             "Conectando VNC...".to_string(),
         )));
         let hidden_flag = Arc::new(AtomicBool::new(hidden));
         let view_only_flag = Arc::new(AtomicBool::new(view_only));
+        let max_fps_flag = Arc::new(AtomicU32::new(max_fps.clamp(1, 30)));
         let stopped_flag = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
@@ -123,6 +160,7 @@ impl VncSession {
         let task_status = status.clone();
         let task_hidden = hidden_flag.clone();
         let task_view_only = view_only_flag.clone();
+        let task_max_fps = max_fps_flag.clone();
         let task_stopped = stopped_flag.clone();
 
         let task = tokio::spawn(async move {
@@ -130,10 +168,12 @@ impl VncSession {
                 host,
                 port,
                 password,
+                quality,
                 task_fb,
                 task_status,
                 task_hidden,
                 task_view_only,
+                task_max_fps,
                 task_stopped,
                 cmd_rx,
             )
@@ -145,10 +185,15 @@ impl VncSession {
             status,
             hidden: hidden_flag,
             view_only: view_only_flag,
+            max_fps: max_fps_flag,
             stopped: stopped_flag,
             cmd_tx,
             task: Some(task),
         }
+    }
+
+    pub fn set_max_fps(&self, max_fps: u32) {
+        self.max_fps.store(max_fps.clamp(1, 30), Ordering::Relaxed);
     }
 
     pub fn status(&self) -> StreamStatus {
@@ -200,10 +245,12 @@ async fn run_vnc_loop(
     host: String,
     port: u16,
     password: String,
+    quality: VncQuality,
     fb: Arc<Framebuffer>,
     status: Arc<RwLock<StreamStatus>>,
     hidden: Arc<AtomicBool>,
     view_only: Arc<AtomicBool>,
+    max_fps: Arc<AtomicU32>,
     stopped: Arc<AtomicBool>,
     mut cmd_rx: mpsc::UnboundedReceiver<VncCommand>,
 ) {
@@ -249,7 +296,12 @@ async fn run_vnc_loop(
         };
         let init = match tokio::time::timeout(
             Duration::from_secs(15),
-            handshake(&mut combined, &password),
+            handshake(
+                &mut combined,
+                &password,
+                quality.jpeg_quality,
+                quality.compression,
+            ),
         )
         .await
         {
@@ -297,6 +349,8 @@ async fn run_vnc_loop(
         let mut last_activity = Instant::now();
         let mut probe_sent_at: Option<Instant> = None;
         let mut last_full_refresh = Instant::now();
+        let mut last_req_at = Instant::now();
+        let mut pending_req_at: Option<Instant> = None;
         let mut watchdog = tokio::time::interval(Duration::from_secs(5));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -320,6 +374,8 @@ async fn run_vnc_loop(
                                     break;
                                 }
                                 last_full_refresh = Instant::now();
+                                last_req_at = Instant::now();
+                                pending_req_at = None;
                             }
                         }
                         Some(VncCommand::KeyEvent { down, keysym }) => {
@@ -337,6 +393,25 @@ async fn run_vnc_loop(
                                 disconnect_reason = "VNC desconectado".to_string();
                                 break;
                             }
+                        }
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = pending_req_at {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                }, if pending_req_at.is_some() => {
+                    pending_req_at = None;
+                    if !hidden.load(Ordering::Acquire) {
+                        let (cur_w, cur_h) = fb.size();
+                        if cur_w > 0 && cur_h > 0 {
+                            fw = cur_w as u16;
+                            fh = cur_h as u16;
+                            if send_fb_update_request(&mut write_half, true, 0, 0, fw, fh).await.is_err() {
+                                disconnect_reason = "VNC desconectado".to_string();
+                                break;
+                            }
+                            last_req_at = Instant::now();
                         }
                     }
                 }
@@ -415,14 +490,23 @@ async fn run_vnc_loop(
                                 break;
                             }
                             if !hidden.load(Ordering::Acquire) {
-                                let (cur_w, cur_h) = fb.size();
-                                if cur_w > 0 && cur_h > 0 {
-                                    fw = cur_w as u16;
-                                    fh = cur_h as u16;
-                                    if send_fb_update_request(&mut write_half, true, 0, 0, fw, fh).await.is_err() {
-                                        disconnect_reason = "VNC desconectado".to_string();
-                                        break;
+                                let min_interval = Duration::from_millis(
+                                    (1000 / max_fps.load(Ordering::Relaxed).clamp(1, 30)) as u64,
+                                );
+                                if last_req_at.elapsed() >= min_interval {
+                                    let (cur_w, cur_h) = fb.size();
+                                    if cur_w > 0 && cur_h > 0 {
+                                        fw = cur_w as u16;
+                                        fh = cur_h as u16;
+                                        if send_fb_update_request(&mut write_half, true, 0, 0, fw, fh).await.is_err() {
+                                            disconnect_reason = "VNC desconectado".to_string();
+                                            break;
+                                        }
+                                        last_req_at = Instant::now();
+                                        pending_req_at = None;
                                     }
+                                } else {
+                                    pending_req_at = Some(last_req_at + min_interval);
                                 }
                             }
                         }

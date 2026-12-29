@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-app"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64",
  "bytes",
@@ -2363,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-gpu"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -2377,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-hik"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libloading 0.8.9",
  "monitor-core",
@@ -2391,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-media"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2411,7 +2411,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-vnc"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bytes",
  "flate2",

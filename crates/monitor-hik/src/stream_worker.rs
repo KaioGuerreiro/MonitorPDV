@@ -19,6 +19,7 @@ struct CallbackState {
     secret_key: Mutex<String>,
     paused: AtomicBool,
     max_fps: AtomicU32,
+    max_width: u32,
     stopped: AtomicBool,
     last_data_ms: AtomicU64,
     last_decoded_ms: AtomicU64,
@@ -180,7 +181,14 @@ unsafe extern "system" fn on_decoded_frame(
     }
     state.last_capture_ms.store(now, Ordering::Relaxed);
 
-    let data = std::slice::from_raw_parts(p_buf, needed).to_vec();
+    let src_data = std::slice::from_raw_parts(p_buf, needed);
+    let (out_w, out_h, data) = if state.max_width > 0 && w > state.max_width as usize {
+        let dst_w = ((state.max_width as usize) & !1).max(2);
+        let dst_h = ((h * dst_w) / w).max(2) & !1;
+        (dst_w, dst_h, downscale_yv12(src_data, w, h, dst_w, dst_h))
+    } else {
+        (w, h, src_data.to_vec())
+    };
     let seq = state.seq.fetch_add(1, Ordering::Relaxed) + 1;
 
     if !state.online_notified.swap(true, Ordering::AcqRel) {
@@ -189,11 +197,87 @@ unsafe extern "system" fn on_decoded_frame(
 
     (state.on_frame)(Yv12Packet {
         stream_id: state.stream_id,
-        width: w as u32,
-        height: h as u32,
+        width: out_w as u32,
+        height: out_h as u32,
         seq,
         data,
     });
+}
+
+pub(crate) fn downscale_yv12(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    let src_y = src_w * src_h;
+    let src_cw = src_w / 2;
+    let src_ch = src_h / 2;
+    let src_c = src_cw * src_ch;
+
+    let dst_y = dst_w * dst_h;
+    let dst_cw = dst_w / 2;
+    let dst_ch = dst_h / 2;
+    let dst_c = dst_cw * dst_ch;
+
+    let mut out = vec![0u8; dst_y + dst_c * 2];
+
+    // Y plane
+    for dy in 0..dst_h {
+        let sy = dy * src_h / dst_h;
+        let srow = sy * src_w;
+        let drow = dy * dst_w;
+        for dx in 0..dst_w {
+            let sx = dx * src_w / dst_w;
+            out[drow + dx] = src[srow + sx];
+        }
+    }
+
+    // V plane then U plane
+    for plane in 0..2 {
+        let soff = src_y + plane * src_c;
+        let doff = dst_y + plane * dst_c;
+        for dy in 0..dst_ch {
+            let sy = dy * src_ch / dst_ch;
+            let srow = soff + sy * src_cw;
+            let drow = doff + dy * dst_cw;
+            for dx in 0..dst_cw {
+                let sx = dx * src_cw / dst_cw;
+                out[drow + dx] = src[srow + sx];
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::downscale_yv12;
+
+    #[test]
+    fn test_downscale_yv12_planes() {
+        let (sw, sh) = (16usize, 8usize);
+        let sy = sw * sh;
+        let sc = (sw / 2) * (sh / 2);
+        let mut src = vec![0u8; sy + sc * 2];
+        for i in 0..sy {
+            src[i] = 100;
+        }
+        for i in sy..sy + sc {
+            src[i] = 140;
+        }
+        for i in sy + sc..src.len() {
+            src[i] = 180;
+        }
+
+        let out = downscale_yv12(&src, sw, sh, 8, 4);
+        assert_eq!(out.len(), 8 * 4 * 3 / 2);
+        assert!(out[..32].iter().all(|&b| b == 100));
+        assert!(out[32..40].iter().all(|&b| b == 140));
+        assert!(out[40..48].iter().all(|&b| b == 180));
+    }
 }
 
 pub struct StreamWorker {
@@ -208,6 +292,7 @@ pub struct StreamParams {
     pub subtype: u32,
     pub paused: bool,
     pub max_fps: u32,
+    pub max_width: u32,
     pub secret_key: String,
 }
 
@@ -225,6 +310,7 @@ impl StreamWorker {
             secret_key: Mutex::new(params.secret_key.clone()),
             paused: AtomicBool::new(params.paused),
             max_fps: AtomicU32::new(params.max_fps.max(1)),
+            max_width: params.max_width,
             stopped: AtomicBool::new(false),
             last_data_ms: AtomicU64::new(0),
             last_decoded_ms: AtomicU64::new(0),

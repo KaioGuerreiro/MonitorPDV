@@ -65,6 +65,8 @@ pub enum HikCommand {
         paused: bool,
         max_fps: u32,
         #[serde(default)]
+        max_width: u32,
+        #[serde(default)]
         secret_key: String,
     },
     UpdateStream {

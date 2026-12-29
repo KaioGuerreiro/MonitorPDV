@@ -14,7 +14,7 @@ use monitor_core::{
 };
 use monitor_gpu::{SharedVideoRegistry, VideoGpuRegistry};
 use monitor_media::{test_rtsp_connection, StreamPoolManager, StreamSource};
-use monitor_vnc::{test_vnc_connection, VncSession};
+use monitor_vnc::{test_vnc_connection, VncQuality, VncSession};
 use parking_lot::Mutex;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -29,8 +29,8 @@ use crate::platform::{
     apply_autostart, assign_displays, keysym_from_winit, list_displays, load_app_icon_rgba,
     prevent_display_sleep, save_snapshot_png, save_snapshot_png_to_dir,
 };
-use crate::theme::{apply_monitor_theme, ACCENT, BG_CANVAS, TEXT_PRIMARY, TEXT_SECONDARY};
-use crate::ui::config_view::{render_config_screen, ConfigAction, ConfigUiState};
+use crate::theme::{apply_config_theme, apply_monitor_theme, ACCENT, BG_CANVAS, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::ui::config_view::{render_config_screen, ConfigAction, ConfigUiState, ProbeStatus};
 use crate::ui::focus_view::{render_focus_modal, FocusAction};
 use crate::ui::tv_view::{render_tv_screen, PaneRenderData, TvAction, TvCardRenderData};
 use crate::ui::update_view::{
@@ -51,8 +51,17 @@ enum UpdateModalTarget {
 }
 
 enum AsyncEvent {
-    Toast { msg: String, is_error: bool },
     PdvModalTest { ok: bool, msg: String },
+    PdvProbeResult {
+        pdv_id: String,
+        status: ProbeStatus,
+        toast: Option<(String, bool)>,
+    },
+    DvrProbeResult {
+        dvr_id: String,
+        status: ProbeStatus,
+        toast: Option<(String, bool)>,
+    },
     DvrChannelsLoaded {
         dvr_id: String,
         channels: Vec<HikChannelInfo>,
@@ -615,11 +624,33 @@ impl MonitorPdvApp {
         let device = self.gpu_device.as_ref().unwrap();
         let registry = self.shared_registry.as_ref().unwrap().clone();
 
+        let displays = list_displays();
+        let (win_w, win_h, min_w, min_h, win_pos) = if let Some(d) = displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| displays.first())
+        {
+            let max_w = d.work_w.saturating_sub(48).max(800);
+            let max_h = d.work_h.saturating_sub(72).max(520);
+            let w = 1240u32.min(max_w);
+            let h = 760u32.min(max_h);
+            let min_w = 900u32.min(w);
+            let min_h = 540u32.min(h);
+            let pos_x = d.work_x + (d.work_w.saturating_sub(w + 16) / 2) as i32;
+            let pos_y = d.work_y + (d.work_h.saturating_sub(h + 42) / 2) as i32;
+            (w, h, min_w, min_h, Some(PhysicalPosition::new(pos_x, pos_y)))
+        } else {
+            (1180, 700, 900, 540, None)
+        };
+
         let mut attrs = Window::default_attributes()
             .with_title("MonitorPDV — Configurações")
-            .with_inner_size(PhysicalSize::new(1180, 780))
-            .with_min_inner_size(PhysicalSize::new(900, 620))
+            .with_inner_size(PhysicalSize::new(win_w, win_h))
+            .with_min_inner_size(PhysicalSize::new(min_w, min_h))
             .with_visible(!self.test_startup);
+        if let Some(pos) = win_pos {
+            attrs = attrs.with_position(pos);
+        }
         if let Some(ic) = Self::make_window_icon() {
             attrs = attrs.with_window_icon(Some(ic));
         }
@@ -639,8 +670,8 @@ impl MonitorPdvApp {
         ) else {
             return;
         };
+        apply_config_theme(&gpu.egui_ctx);
 
-        let displays = list_displays();
         self.config_ui = Some(ConfigUiState::new(self.config.clone(), displays));
         self.config_window = Some((wid, gpu));
     }
@@ -729,12 +760,30 @@ impl MonitorPdvApp {
             }
         }
 
+        let cam_res = self.config.general.camera_resolution;
+        let cam_fps = self.config.general.camera_fps.clamp(1, 30);
+        let vnc_res = self.config.general.vnc_resolution;
+        let vnc_fps = self.config.general.vnc_fps.clamp(1, 30);
+        let vnc_quality = VncQuality {
+            jpeg_quality: vnc_res.jpeg_quality(),
+            compression: vnc_res.compression_level(),
+        };
+        let vnc_ck_for = |ck: &str| format!("{ck}|{}", vnc_res.as_key());
+
         // Remove stale VNC sessions
-        self.vnc_pool
-            .retain(|id, (ck, _)| match pdv_map.get(id) {
-                Some((_, new_ck)) => new_ck == ck && keep_ids.contains(id),
-                None => false,
-            });
+        let stale_vnc: Vec<String> = self
+            .vnc_pool
+            .iter()
+            .filter(|(id, (ck, _))| match pdv_map.get(*id) {
+                Some((_, new_ck)) => vnc_ck_for(new_ck) != *ck || !keep_ids.contains(*id),
+                None => true,
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale_vnc {
+            self.vnc_pool.remove(&id);
+            self.vnc_last_gen.remove(&id);
+        }
         // Remove stale camera streams
         let mut active_cam_keys: HashSet<String> = HashSet::new();
         for entry in self.tv_windows.values() {
@@ -758,23 +807,33 @@ impl MonitorPdvApp {
             if !pdv.vnc_host.trim().is_empty() {
                 if let Some((_, sess)) = self.vnc_pool.get(&id) {
                     sess.set_hidden(is_hidden);
+                    sess.set_max_fps(vnc_fps);
                 } else {
-                    let sess = VncSession::spawn(
+                    let vnc_ck = vnc_ck_for(&ck);
+                    let sess = VncSession::spawn_with_options(
                         pdv.vnc_host.clone(),
                         pdv.vnc_port,
                         pdv.vnc_password.clone(),
                         true,
                         is_hidden,
+                        vnc_quality,
+                        vnc_fps,
                     );
-                    self.vnc_pool.insert(id.clone(), (ck.clone(), sess));
+                    self.vnc_pool.insert(id.clone(), (vnc_ck, sess));
                 }
             }
 
-            // Camera stream (sub-stream for grid)
-            let cam_key = format!("cam:{id}:sub");
+            // Camera stream (uses global resolution & FPS)
+            let cam_key = format!("cam:{id}:{}", cam_res.as_key());
             active_cam_keys.insert(cam_key.clone());
-            let source = StreamSource::from_pdv(&pdv, &self.config.dvrs, false);
-            self.stream_pool.ensure_stream(cam_key.clone(), source, is_hidden, 10);
+            let source = StreamSource::from_pdv(&pdv, &self.config.dvrs, cam_res.uses_main_stream());
+            self.stream_pool.ensure_stream(
+                cam_key.clone(),
+                source,
+                is_hidden,
+                cam_fps,
+                cam_res.max_width(),
+            );
             self.cam_keys_by_pdv.insert(id, (ck, cam_key));
         }
 
@@ -1040,7 +1099,10 @@ impl MonitorPdvApp {
                 ConfigAction::OpenUpdateModal => {
                     self.update_modal_target = UpdateModalTarget::Config;
                 }
-                ConfigAction::TestPdv { pdv } => {
+                ConfigAction::TestPdv { pdv, silent } => {
+                    if self.test_startup && silent {
+                        continue;
+                    }
                     let dvrs = self
                         .config_ui
                         .as_ref()
@@ -1051,13 +1113,48 @@ impl MonitorPdvApp {
                     self.rt.spawn(async move {
                         let vnc_res = test_vnc_connection(&pdv.vnc_host, pdv.vnc_port).await;
                         let (cam_ok, cam_msg) = probe_camera(&pdv, &dvrs, hik).await;
-                        let all_ok = vnc_res.ok && cam_ok;
-                        let _ = tx.send(AsyncEvent::Toast {
-                            msg: format!(
-                                "{} — VNC: {} | CAM: {cam_msg}",
-                                pdv.name, vnc_res.message
-                            ),
-                            is_error: !all_ok,
+                        let detail = if pdv.camera_mode == CameraMode::None {
+                            format!("VNC: {}", vnc_res.message)
+                        } else {
+                            format!("VNC: {} | CAM: {cam_msg}", vnc_res.message)
+                        };
+                        let (status, all_ok) = if pdv.camera_mode == CameraMode::None {
+                            if vnc_res.ok {
+                                (ProbeStatus::Online(detail.clone()), true)
+                            } else {
+                                (ProbeStatus::Offline(detail.clone()), false)
+                            }
+                        } else if vnc_res.ok && cam_ok {
+                            (ProbeStatus::Online(detail.clone()), true)
+                        } else if vnc_res.ok || cam_ok {
+                            (ProbeStatus::Partial(detail.clone()), false)
+                        } else {
+                            (ProbeStatus::Offline(detail.clone()), false)
+                        };
+                        let toast = if silent {
+                            None
+                        } else {
+                            let vnc_short = if vnc_res.ok {
+                                "VNC OK".to_string()
+                            } else {
+                                format!("VNC erro ({})", vnc_res.message)
+                            };
+                            let summary = if pdv.camera_mode == CameraMode::None {
+                                format!("{} — {vnc_short}", pdv.name)
+                            } else {
+                                let cam_short = if cam_ok {
+                                    "CAM OK".to_string()
+                                } else {
+                                    format!("CAM erro ({cam_msg})")
+                                };
+                                format!("{} — {vnc_short} | {cam_short}", pdv.name)
+                            };
+                            Some((summary, !all_ok))
+                        };
+                        let _ = tx.send(AsyncEvent::PdvProbeResult {
+                            pdv_id: pdv.id,
+                            status,
+                            toast,
                         });
                     });
                 }
@@ -1084,7 +1181,10 @@ impl MonitorPdvApp {
                         let _ = tx.send(AsyncEvent::PdvModalTest { ok, msg });
                     });
                 }
-                ConfigAction::TestDvr { dvr } => {
+                ConfigAction::TestDvr { dvr, silent } => {
+                    if self.test_startup && silent {
+                        continue;
+                    }
                     let hik = self.stream_pool.hik.clone();
                     let tx = self.async_tx.clone();
                     self.rt.spawn(async move {
@@ -1102,9 +1202,22 @@ impl MonitorPdvApp {
                             let res = test_rtsp_connection(&urls.sub_url).await;
                             (res.ok, res.message)
                         };
-                        let _ = tx.send(AsyncEvent::Toast {
-                            msg: format!("{} — {msg}", dvr.name),
-                            is_error: !ok,
+                        let status = if ok {
+                            ProbeStatus::Online(msg.clone())
+                        } else {
+                            ProbeStatus::Offline(msg.clone())
+                        };
+                        let toast = if silent {
+                            None
+                        } else if ok {
+                            Some((format!("{} — DVR online", dvr.name), false))
+                        } else {
+                            Some((format!("{} — {msg}", dvr.name), true))
+                        };
+                        let _ = tx.send(AsyncEvent::DvrProbeResult {
+                            dvr_id: dvr.id,
+                            status,
+                            toast,
                         });
                     });
                 }
@@ -1141,15 +1254,34 @@ impl MonitorPdvApp {
     fn drain_async_events(&mut self) {
         while let Ok(ev) = self.async_rx.try_recv() {
             match ev {
-                AsyncEvent::Toast { msg, is_error } => {
-                    if let Some(ui) = &mut self.config_ui {
-                        ui.set_toast(msg, is_error);
-                    }
-                }
                 AsyncEvent::PdvModalTest { ok, msg } => {
                     if let Some(ui) = &mut self.config_ui {
                         if let Some(m) = &mut ui.pdv_modal {
                             m.test_output = Some((ok, msg));
+                        }
+                    }
+                }
+                AsyncEvent::PdvProbeResult {
+                    pdv_id,
+                    status,
+                    toast,
+                } => {
+                    if let Some(ui) = &mut self.config_ui {
+                        ui.pdv_status.insert(pdv_id, status);
+                        if let Some((msg, is_error)) = toast {
+                            ui.set_toast(msg, is_error);
+                        }
+                    }
+                }
+                AsyncEvent::DvrProbeResult {
+                    dvr_id,
+                    status,
+                    toast,
+                } => {
+                    if let Some(ui) = &mut self.config_ui {
+                        ui.dvr_status.insert(dvr_id, status);
+                        if let Some((msg, is_error)) = toast {
+                            ui.set_toast(msg, is_error);
                         }
                     }
                 }
@@ -1347,12 +1479,17 @@ impl MonitorPdvApp {
 
         let _guard = self.rt.enter();
         let vnc = if !pdv.vnc_host.trim().is_empty() {
-            Some(VncSession::spawn(
+            Some(VncSession::spawn_with_options(
                 pdv.vnc_host.clone(),
                 pdv.vnc_port,
                 pdv.vnc_password.clone(),
                 true,
                 false,
+                VncQuality {
+                    jpeg_quality: 9,
+                    compression: 2,
+                },
+                self.config.general.vnc_fps.max(20),
             ))
         } else {
             None
@@ -1360,8 +1497,13 @@ impl MonitorPdvApp {
 
         let cam_key = format!("focus:cam:{}:main", pdv.id);
         let source = StreamSource::from_pdv(&pdv, &self.config.dvrs, true);
-        self.stream_pool
-            .ensure_stream(cam_key.clone(), source, false, 15);
+        self.stream_pool.ensure_stream(
+            cam_key.clone(),
+            source,
+            false,
+            self.config.general.camera_fps.max(15),
+            0,
+        );
 
         let status_text = format!(
             "{}:{}",
@@ -1479,7 +1621,75 @@ impl MonitorPdvApp {
         });
     }
 
+    fn sync_config_live_statuses(&mut self) {
+        let Some(ui) = &mut self.config_ui else {
+            return;
+        };
+        ui.live_pdv_status.clear();
+        ui.live_dvr_status.clear();
+
+        for pdv in &self.config.pdvs {
+            let vnc_status = self.vnc_pool.get(&pdv.id).map(|(_, s)| s.status());
+            let cam_status = self
+                .cam_keys_by_pdv
+                .get(&pdv.id)
+                .and_then(|(_, cam_key)| self.stream_pool.get(cam_key))
+                .map(|s| s.status());
+
+            if vnc_status.is_none() && cam_status.is_none() {
+                continue;
+            }
+
+            if pdv.camera_mode == CameraMode::Dvr && !pdv.dvr_id.is_empty() {
+                if let Some(StreamStatus::Online(_)) = &cam_status {
+                    ui.live_dvr_status.insert(
+                        pdv.dvr_id.clone(),
+                        ProbeStatus::Online("Câmera ativa nas TVs".to_string()),
+                    );
+                }
+            }
+
+            let combined = match pdv.camera_mode {
+                CameraMode::None => match vnc_status {
+                    Some(StreamStatus::Online(m)) => ProbeStatus::Online(format!("VNC: {m}")),
+                    Some(StreamStatus::Connecting(_)) => ProbeStatus::Checking,
+                    Some(StreamStatus::Offline(m)) => ProbeStatus::Offline(format!("VNC: {m}")),
+                    None => continue,
+                },
+                _ => match (vnc_status, cam_status) {
+                    (Some(StreamStatus::Online(vm)), Some(StreamStatus::Online(cm))) => {
+                        ProbeStatus::Online(format!("VNC: {vm} | CAM: {cm}"))
+                    }
+                    (Some(StreamStatus::Connecting(_)), _)
+                    | (_, Some(StreamStatus::Connecting(_))) => ProbeStatus::Checking,
+                    (Some(StreamStatus::Online(vm)), Some(StreamStatus::Offline(cm)))
+                    | (Some(StreamStatus::Offline(vm)), Some(StreamStatus::Online(cm))) => {
+                        ProbeStatus::Partial(format!("VNC: {vm} | CAM: {cm}"))
+                    }
+                    (Some(StreamStatus::Offline(vm)), Some(StreamStatus::Offline(cm))) => {
+                        ProbeStatus::Offline(format!("VNC: {vm} | CAM: {cm}"))
+                    }
+                    (Some(StreamStatus::Online(vm)), None) => {
+                        ProbeStatus::Online(format!("VNC: {vm}"))
+                    }
+                    (None, Some(StreamStatus::Online(cm))) => {
+                        ProbeStatus::Online(format!("CAM: {cm}"))
+                    }
+                    (Some(StreamStatus::Offline(vm)), None) => {
+                        ProbeStatus::Offline(format!("VNC: {vm}"))
+                    }
+                    (None, Some(StreamStatus::Offline(cm))) => {
+                        ProbeStatus::Offline(format!("CAM: {cm}"))
+                    }
+                    (None, None) => continue,
+                },
+            };
+            ui.live_pdv_status.insert(pdv.id.clone(), combined);
+        }
+    }
+
     fn render_config_window(&mut self) {
+        self.sync_config_live_statuses();
         let mut actions = Vec::new();
         let mut update_actions = Vec::new();
         let show_modal = self.update_modal_target == UpdateModalTarget::Config;
@@ -1586,11 +1796,13 @@ impl MonitorPdvApp {
                 });
             } else {
                 let mut cards = Vec::with_capacity(entry.state.pdvs.len());
+                let vnc_max_w = self.config.general.vnc_resolution.max_width();
+                let cam_res_key = self.config.general.camera_resolution.as_key();
                 for pdv in &entry.state.pdvs {
                     let (vnc_frame, vnc_has_content, vnc_status) =
                         if let Some((_, sess)) = self.vnc_pool.get(&pdv.id) {
                             let last_g = self.vnc_last_gen.get(&pdv.id).copied().unwrap_or(0);
-                            let f = sess.fb.snapshot_if_newer(last_g);
+                            let f = sess.fb.snapshot_if_newer_scaled(last_g, vnc_max_w);
                             if let Some(ref nf) = f {
                                 self.vnc_last_gen.insert(pdv.id.clone(), nf.seq);
                             }
@@ -1603,7 +1815,7 @@ impl MonitorPdvApp {
                             )
                         };
 
-                    let cam_key = format!("cam:{}:sub", pdv.id);
+                    let cam_key = format!("cam:{}:{cam_res_key}", pdv.id);
                     let (cam_frame, cam_has_content, cam_status) =
                         if let Some(slot) = self.stream_pool.get(&cam_key) {
                             let f = slot.latest_frame();
@@ -1836,7 +2048,6 @@ impl ApplicationHandler for MonitorPdvApp {
         // TV windows
         let mut tv_actions = Vec::new();
         let mut close_tv = false;
-        let mut close_focus = false;
         let mut do_redraw = false;
 
         if let Some(entry) = self.tv_windows.get_mut(&window_id) {
@@ -1869,9 +2080,6 @@ impl ApplicationHandler for MonitorPdvApp {
                             Key::Named(NamedKey::F11) => {
                                 tv_actions.push(TvAction::ToggleFullscreen(entry.tv_index));
                             }
-                            Key::Named(NamedKey::Escape) if entry.focus.is_some() => {
-                                close_focus = true;
-                            }
                             Key::Named(NamedKey::Space) if entry.focus.is_none() => {
                                 tv_actions.push(TvAction::TogglePause(entry.tv_index));
                             }
@@ -1902,9 +2110,6 @@ impl ApplicationHandler for MonitorPdvApp {
             }
         }
 
-        if close_focus {
-            self.close_focus_on_tv(window_id);
-        }
         if !tv_actions.is_empty() {
             self.process_tv_actions(window_id, Vec::new(), tv_actions);
         }

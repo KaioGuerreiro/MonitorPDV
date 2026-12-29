@@ -1,6 +1,6 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use monitor_core::{StreamStatus, VideoFrame};
@@ -213,6 +213,7 @@ pub async fn run_rtsp_loop(
     status_slot: Arc<RwLock<StreamStatus>>,
     hidden: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    max_fps: Arc<AtomicU32>,
 ) {
     const BACKOFF_SECS: [u64; 4] = [3, 5, 10, 15];
     let mut attempt = 0usize;
@@ -335,6 +336,7 @@ pub async fn run_rtsp_loop(
         let mut mjpeg_seq = 0u64;
         let mut sent_params = false;
         let mut online_sent = false;
+        let mut last_emit: Option<Instant> = None;
         attempt = 0;
 
         while !stopped.load(Ordering::Acquire) {
@@ -348,6 +350,11 @@ pub async fn run_rtsp_loop(
                         if hidden.load(Ordering::Acquire) {
                             continue;
                         }
+                        let min_ms =
+                            (1000 / max_fps.load(Ordering::Relaxed).clamp(1, 30)) as u64;
+                        if last_emit.is_some_and(|t| t.elapsed() < Duration::from_millis(min_ms)) {
+                            continue;
+                        }
                         mjpeg_seq += 1;
                         if let Ok(frame) = decode_mjpeg_to_rgba(vf.data(), mjpeg_seq) {
                             if !online_sent {
@@ -356,6 +363,7 @@ pub async fn run_rtsp_loop(
                                     StreamStatus::Online("RTSP MJPEG ao vivo".to_string());
                             }
                             *frame_slot.lock() = Some(frame);
+                            last_emit = Some(Instant::now());
                         }
                     } else if let Some(dec) = decoder.as_mut() {
                         if !sent_params || vf.is_random_access_point() {
@@ -376,8 +384,16 @@ pub async fn run_rtsp_loop(
                                 *status_slot.write() = StreamStatus::Online(label.to_string());
                             }
                             if !hidden.load(Ordering::Acquire) {
+                                let min_ms =
+                                    (1000 / max_fps.load(Ordering::Relaxed).clamp(1, 30)) as u64;
+                                if last_emit
+                                    .is_some_and(|t| t.elapsed() < Duration::from_millis(min_ms))
+                                {
+                                    continue;
+                                }
                                 if let Some(last) = decoded_frames.into_iter().last() {
                                     *frame_slot.lock() = Some(last);
+                                    last_emit = Some(Instant::now());
                                 }
                             }
                         }

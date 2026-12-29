@@ -216,6 +216,7 @@ impl HikSupervisor {
         subtype: u32,
         paused: bool,
         max_fps: u32,
+        max_width: u32,
         targets: HikStreamTargets,
     ) -> u32 {
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
@@ -234,6 +235,7 @@ impl HikSupervisor {
             subtype,
             paused,
             max_fps,
+            max_width,
             secret_key: String::new(),
         });
         stream_id

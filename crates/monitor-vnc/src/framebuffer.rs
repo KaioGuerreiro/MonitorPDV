@@ -191,13 +191,47 @@ impl Framebuffer {
     }
 
     pub fn snapshot_if_newer(&self, last_gen: u64) -> Option<VideoFrame> {
+        self.snapshot_if_newer_scaled(last_gen, 0)
+    }
+
+    pub fn snapshot_if_newer_scaled(&self, last_gen: u64, max_width: u32) -> Option<VideoFrame> {
         let mut guard = self.inner.lock();
         if guard.width == 0 || guard.height == 0 || guard.generation == last_gen {
             return None;
         }
         guard.dirty = None;
-        let data = Bytes::copy_from_slice(&guard.rgba);
-        Some(VideoFrame::rgba(guard.width, guard.height, data, guard.generation))
+        if max_width == 0 || guard.width <= max_width {
+            let data = Bytes::copy_from_slice(&guard.rgba);
+            return Some(VideoFrame::rgba(
+                guard.width,
+                guard.height,
+                data,
+                guard.generation,
+            ));
+        }
+
+        let src_w = guard.width as usize;
+        let src_h = guard.height as usize;
+        let dst_w = (max_width as usize).max(2);
+        let dst_h = ((src_h as u64 * dst_w as u64) / src_w as u64).max(2) as usize;
+        let mut out = vec![0u8; dst_w * dst_h * 4];
+        for dy in 0..dst_h {
+            let sy = dy * src_h / dst_h;
+            let srow = sy * src_w * 4;
+            let drow = dy * dst_w * 4;
+            for dx in 0..dst_w {
+                let sx = dx * src_w / dst_w;
+                let si = srow + sx * 4;
+                let di = drow + dx * 4;
+                out[di..di + 4].copy_from_slice(&guard.rgba[si..si + 4]);
+            }
+        }
+        Some(VideoFrame::rgba(
+            dst_w as u32,
+            dst_h as u32,
+            Bytes::from(out),
+            guard.generation,
+        ))
     }
 
     pub fn snapshot_always(&self) -> Option<VideoFrame> {
@@ -219,5 +253,22 @@ impl Framebuffer {
 
     pub fn take_dirty(&self) -> Option<DirtyRect> {
         self.inner.lock().dirty.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Framebuffer;
+
+    #[test]
+    fn test_snapshot_if_newer_scaled() {
+        let fb = Framebuffer::new(16, 8);
+        fb.fill_rect(0, 0, 16, 8, 10, 20, 30);
+        let scaled = fb.snapshot_if_newer_scaled(0, 8).expect("should scale");
+        assert_eq!(scaled.width, 8);
+        assert_eq!(scaled.height, 4);
+        assert_eq!(scaled.data.len(), 8 * 4 * 4);
+        assert_eq!(&scaled.data[0..4], &[10, 20, 30, 255]);
+        assert!(fb.snapshot_if_newer_scaled(scaled.seq, 8).is_none());
     }
 }

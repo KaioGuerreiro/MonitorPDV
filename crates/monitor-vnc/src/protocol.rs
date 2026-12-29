@@ -34,6 +34,8 @@ pub struct ServerInit {
 pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     password: &str,
+    jpeg_quality: u8,
+    compression: u8,
 ) -> Result<ServerInit, ProtocolError> {
     let mut banner = [0u8; 12];
     stream.read_exact(&mut banner).await?;
@@ -150,6 +152,8 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream.write_all(&set_pf).await?;
 
     // SetEncodings: prefer Tight, ZRLE, Hextile, Zlib, CopyRect, RRE, Raw + pseudo encodings
+    let q_enc = -32 + (jpeg_quality.min(9) as i32);
+    let c_enc = -256 + (compression.min(9) as i32);
     let encodings: [i32; 11] = [
         ENC_TIGHT,
         ENC_ZRLE,
@@ -160,8 +164,8 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         ENC_RAW,
         ENC_DESKTOP_SIZE,
         ENC_LAST_RECT,
-        -28,  // JPEG quality level 4 (-32 + 4)
-        -250, // Compression level 6 (-256 + 6)
+        q_enc,
+        c_enc,
     ];
     let mut set_enc = Vec::with_capacity(4 + encodings.len() * 4);
     set_enc.push(2); // msg-type SetEncodings

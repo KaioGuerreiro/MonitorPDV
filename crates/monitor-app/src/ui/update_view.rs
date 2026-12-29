@@ -3,8 +3,9 @@ use std::sync::Arc;
 use egui::{Align, Color32, Layout, RichText, Rounding, ScrollArea, Stroke, Vec2};
 
 use crate::theme::{
-    ACCENT, ACCENT_STRONG, BG_ELEVATED, BG_PANE, BG_SURFACE, BORDER_STRONG, STATUS_CONNECTING,
-    STATUS_OFFLINE, STATUS_ONLINE, TEXT_PRIMARY, TEXT_SECONDARY,
+    semibold_text, ACCENT, ACCENT_SOFT, ACCENT_STRONG, BG_ELEVATED, BG_INPUT, BG_SURFACE,
+    BORDER_STRONG, BORDER_SUBTLE, STATUS_CONNECTING, STATUS_OFFLINE, STATUS_ONLINE, SUCCESS_SOFT,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::updater::{DownloadProgress, ReleaseInfo, CURRENT_VERSION};
 
@@ -44,9 +45,13 @@ pub fn render_update_banner(ctx: &egui::Context, info: &ReleaseInfo) -> Option<U
         )
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dr.center(), 4.0, ACCENT);
                 ui.label(
                     RichText::new(format!(
-                        "[!] Nova atualização disponível: {} (atual: v{})",
+                        "Nova atualização disponível: {} (atual: v{})",
                         info.tag_name, CURRENT_VERSION
                     ))
                     .size(12.0)
@@ -90,19 +95,30 @@ pub fn render_update_modal(ctx: &egui::Context, state: &UpdateUiState) -> Vec<Up
     let mut actions = Vec::new();
     let mut open = true;
 
-    egui::Window::new("Atualização do MonitorPDV")
+    egui::Area::new(egui::Id::new("monitorpdv_update_backdrop"))
+        .fixed_pos(egui::Pos2::ZERO)
+        .order(egui::Order::Middle)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let rect = ctx.screen_rect();
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(4, 6, 12, 160));
+        });
+
+    egui::Window::new(semibold_text("Atualização do MonitorPDV", 15.0, TEXT_PRIMARY))
         .id(egui::Id::new("monitorpdv_update_modal"))
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
+        .auto_sized()
+        .min_width(500.0)
+        .max_width(560.0)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_width(520.0)
         .frame(
             egui::Frame::none()
                 .fill(BG_SURFACE)
                 .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(egui::Margin::same(16.0)),
+                .rounding(Rounding::same(10.0))
+                .inner_margin(egui::Margin::same(18.0)),
         )
         .show(ctx, |ui| match state {
             UpdateUiState::Idle => {
@@ -140,14 +156,28 @@ pub fn render_update_modal(ctx: &egui::Context, state: &UpdateUiState) -> Vec<Up
                 });
             }
             UpdateUiState::UpToDate => {
-                ui.label(
-                    RichText::new(format!(
-                        "[OK] Você já está usando a versão mais recente (v{CURRENT_VERSION})."
-                    ))
-                    .color(STATUS_ONLINE)
-                    .strong(),
-                );
-                ui.add_space(10.0);
+                egui::Frame::none()
+                    .fill(SUCCESS_SOFT)
+                    .stroke(Stroke::new(1.0_f32, STATUS_ONLINE.gamma_multiply(0.5)))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 4.0, STATUS_ONLINE);
+                            ui.label(
+                                semibold_text(
+                                    format!(
+                                        "Você já está usando a versão mais recente (v{CURRENT_VERSION})."
+                                    ),
+                                    13.0,
+                                    STATUS_ONLINE,
+                                ),
+                            );
+                        });
+                    });
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui.button("Verificar Novamente").clicked() {
                         actions.push(UpdateAction::CheckNow);
@@ -158,15 +188,24 @@ pub fn render_update_modal(ctx: &egui::Context, state: &UpdateUiState) -> Vec<Up
                 });
             }
             UpdateUiState::Available(info) => {
-                ui.label(
-                    RichText::new(format!(
-                        "Nova versão disponível: v{CURRENT_VERSION} -> v{}",
-                        info.version
-                    ))
-                    .size(15.0)
-                    .strong()
-                    .color(ACCENT),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        semibold_text(
+                            format!("Nova versão disponível: v{CURRENT_VERSION} → v{}", info.version),
+                            15.5,
+                            TEXT_PRIMARY,
+                        ),
+                    );
+                    egui::Frame::none()
+                        .fill(ACCENT_SOFT)
+                        .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.45)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(semibold_text(&info.tag_name, 11.0, ACCENT));
+                        });
+                });
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new(&info.title)
                         .size(12.5)
@@ -180,23 +219,19 @@ pub fn render_update_modal(ctx: &egui::Context, state: &UpdateUiState) -> Vec<Up
                         "sem hash SHA-256 nas notas"
                     };
                     ui.label(
-                        RichText::new(format!("Pacote: {} ({mb:.2} MB, {sha_status})", info.asset_name))
+                        RichText::new(format!("Pacote: {} ({mb:.2} MB • {sha_status})", info.asset_name))
                             .size(11.5)
                             .color(TEXT_SECONDARY),
                     );
                 }
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Novidades da versão:")
-                        .size(12.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
+                ui.add_space(10.0);
+                ui.label(semibold_text("Novidades da versão", 12.0, TEXT_PRIMARY));
+                ui.add_space(4.0);
                 egui::Frame::none()
-                    .fill(BG_PANE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(egui::Margin::same(10.0))
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(12.0))
                     .show(ui, |ui| {
                         ScrollArea::vertical()
                             .max_height(200.0)

@@ -9,6 +9,7 @@ fn make_test_pdvs(count: usize, tv_count: usize) -> Vec<PdvConfig> {
             let num = format!("{:02}", i + 1);
             PdvConfig {
                 id: format!("test-pdv-{num}"),
+                store: String::new(),
                 name: format!("PDV {num}"),
                 tv_index: TvAssignment::Index((i / per_tv).min(tv_count - 1)),
                 order: i as i64,
@@ -64,6 +65,7 @@ fn test_config_store_rtsp_and_csv() {
     };
     let pdv1 = PdvConfig {
         id: "pdv-1".to_string(),
+        store: String::new(),
         name: "PDV 01".to_string(),
         tv_index: TvAssignment::Index(0),
         order: 0,
@@ -213,6 +215,7 @@ fn test_rotation_engine_per_tv_and_global() {
             TvConfig::new_default(1),
             TvConfig::new_default(2),
         ],
+        stores: Vec::new(),
         dvrs: Vec::new(),
         pdvs: demo_pdvs.clone(),
     };
@@ -265,6 +268,7 @@ fn test_rotation_engine_per_tv_and_global() {
             TvConfig::new_default(1),
             TvConfig::new_default(2),
         ],
+        stores: Vec::new(),
         dvrs: Vec::new(),
         pdvs: demo_pdvs,
     };
@@ -321,6 +325,7 @@ fn test_hik_proto_roundtrip() {
         subtype: 1,
         paused: false,
         max_fps: 10,
+        max_width: 0,
         secret_key: String::new(),
     };
     let mut buf = Vec::new();
@@ -346,4 +351,66 @@ fn test_hik_proto_roundtrip() {
         }
         _ => panic!("expected yv12 frame"),
     }
+}
+
+#[test]
+fn test_resolution_and_fps_defaults_and_clamping() {
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.general.camera_resolution, CameraResolution::SubStream);
+    assert_eq!(cfg.general.camera_fps, 10);
+    assert_eq!(cfg.general.vnc_resolution, VncResolution::Medium);
+    assert_eq!(cfg.general.vnc_fps, 10);
+    cfg.general.camera_fps = 99;
+    cfg.general.vnc_fps = 0;
+    let norm = normalize_config(cfg);
+    assert_eq!(norm.general.camera_fps, 30);
+    assert_eq!(norm.general.vnc_fps, 1);
+}
+
+#[test]
+fn test_store_grouping_and_normalization() {
+    let dvr = DvrConfig {
+        id: "dvr-loja02".to_string(),
+        name: "LOJA 02".to_string(),
+        ..Default::default()
+    };
+    let explicit_pdv = PdvConfig {
+        store: "LOJA 02".to_string(),
+        name: "Caixa Central".to_string(),
+        camera_mode: CameraMode::None,
+        ..Default::default()
+    };
+    let legacy_pdv = PdvConfig {
+        store: String::new(),
+        name: "PDV 11".to_string(),
+        camera_mode: CameraMode::Dvr,
+        dvr_id: "dvr-loja02".to_string(),
+        ..Default::default()
+    };
+
+    let (k1, l1, _) = get_pdv_store_info(&explicit_pdv, std::slice::from_ref(&dvr));
+    let (k2, l2, _) = get_pdv_store_info(&legacy_pdv, std::slice::from_ref(&dvr));
+    assert_eq!(k1, store_group_key("LOJA 02"));
+    assert_eq!(k1, k2);
+    assert_eq!(l1, "LOJA 02");
+    assert_eq!(l2, "LOJA 02");
+
+    let mut cfg = AppConfig::default();
+    cfg.stores = vec![
+        StoreConfig {
+            id: String::new(),
+            name: " loja 02 ".to_string(),
+            default_dvr_id: "dvr-loja02".to_string(),
+        },
+        StoreConfig {
+            id: "dup".to_string(),
+            name: "LOJA 02".to_string(),
+            default_dvr_id: String::new(),
+        },
+    ];
+    let norm = normalize_config(cfg);
+    assert_eq!(norm.stores.len(), 1);
+    assert_eq!(norm.stores[0].name, "loja 02");
+    assert_eq!(norm.stores[0].default_dvr_id, "dvr-loja02");
+    assert!(!norm.stores[0].id.is_empty());
 }

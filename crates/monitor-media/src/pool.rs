@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use monitor_core::{build_rtsp_urls, CameraMode, DvrConfig, DvrPreset, PdvConfig, StreamStatus, VideoFrame};
@@ -75,6 +75,7 @@ enum ActiveBackend {
     Hik { stream_id: u32, max_fps: u32 },
     Rtsp {
         stopped: Arc<AtomicBool>,
+        max_fps: Arc<AtomicU32>,
         task: JoinHandle<()>,
     },
     None,
@@ -124,10 +125,11 @@ impl StreamPoolManager {
         source: StreamSource,
         hidden: bool,
         max_fps: u32,
+        max_width: u32,
     ) {
-        if let Some(slot) = self.slots.get(&key) {
-            self.set_hidden(&key, hidden);
-            let _ = slot;
+        let fps = max_fps.clamp(1, 30);
+        if self.slots.contains_key(&key) {
+            self.update_slot(&key, hidden, fps);
             return;
         }
 
@@ -148,7 +150,8 @@ impl StreamPoolManager {
                     channel,
                     subtype,
                     hidden,
-                    max_fps.max(1),
+                    fps,
+                    max_width,
                     HikStreamTargets {
                         frame: frame.clone(),
                         status: status.clone(),
@@ -156,15 +159,17 @@ impl StreamPoolManager {
                 );
                 ActiveBackend::Hik {
                     stream_id: sid,
-                    max_fps: max_fps.max(1),
+                    max_fps: fps,
                 }
             }
             StreamSource::Rtsp { url } => {
                 let stopped = Arc::new(AtomicBool::new(false));
+                let fps_atomic = Arc::new(AtomicU32::new(fps));
                 let t_frame = frame.clone();
                 let t_status = status.clone();
                 let t_hidden = hidden_flag.clone();
                 let t_stopped = stopped.clone();
+                let t_fps = fps_atomic.clone();
                 let permits = self.visible_permits.clone();
                 let task = tokio::spawn(async move {
                     let _permit = if !hidden {
@@ -177,9 +182,13 @@ impl StreamPoolManager {
                     }
                     // Release concurrency slot as soon as connection loop takes off
                     drop(_permit);
-                    run_rtsp_loop(url, t_frame, t_status, t_hidden, t_stopped).await;
+                    run_rtsp_loop(url, t_frame, t_status, t_hidden, t_stopped, t_fps).await;
                 });
-                ActiveBackend::Rtsp { stopped, task }
+                ActiveBackend::Rtsp {
+                    stopped,
+                    max_fps: fps_atomic,
+                    task,
+                }
             }
             StreamSource::None => {
                 *status.write() = StreamStatus::Offline("Câmera não configurada".to_string());
@@ -196,6 +205,31 @@ impl StreamPoolManager {
                 backend,
             },
         );
+    }
+
+    pub fn update_slot(&mut self, key: &str, hidden: bool, max_fps: u32) {
+        let Some(slot) = self.slots.get_mut(key) else {
+            return;
+        };
+        let fps = max_fps.clamp(1, 30);
+        let was_hidden = slot.hidden.swap(hidden, Ordering::AcqRel);
+        match &mut slot.backend {
+            ActiveBackend::Hik {
+                stream_id,
+                max_fps: cur_fps,
+            } => {
+                if was_hidden != hidden || *cur_fps != fps {
+                    *cur_fps = fps;
+                    self.hik.update_stream(*stream_id, hidden, fps);
+                }
+            }
+            ActiveBackend::Rtsp {
+                max_fps: cur_fps, ..
+            } => {
+                cur_fps.store(fps, Ordering::Relaxed);
+            }
+            ActiveBackend::None => {}
+        }
     }
 
     pub fn set_hidden(&self, key: &str, hidden: bool) {
@@ -217,7 +251,7 @@ impl StreamPoolManager {
                 ActiveBackend::Hik { stream_id, .. } => {
                     self.hik.unsubscribe(stream_id);
                 }
-                ActiveBackend::Rtsp { stopped, task } => {
+                ActiveBackend::Rtsp { stopped, task, .. } => {
                     stopped.store(true, Ordering::Release);
                     task.abort();
                 }

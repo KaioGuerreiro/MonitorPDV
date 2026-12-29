@@ -273,6 +273,7 @@ fn run_daemon(connect_addr: &str, token: &str, parent_pid: u32) -> Result<(), St
                         subtype,
                         paused,
                         max_fps,
+                        max_width,
                         secret_key,
                     } => {
                         if let Some(old) = workers.remove(&stream_id) {
@@ -293,6 +294,7 @@ fn run_daemon(connect_addr: &str, token: &str, parent_pid: u32) -> Result<(), St
                                 subtype,
                                 paused,
                                 max_fps,
+                                max_width,
                                 secret_key,
                             },
                             on_frame.clone(),
